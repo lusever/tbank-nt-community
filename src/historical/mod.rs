@@ -177,7 +177,6 @@ pub(crate) struct ResolvedTbankInstrument {
     figi: String,
     pub(crate) ticker: String,
     pub(crate) class_code: String,
-    pub(crate) instrument_kind: String,
     /// Number of Nautilus units represented by one T-Bank trade lot.
     pub(crate) lot_size: u32,
     /// Price precision from the resolved Nautilus instrument definition.
@@ -263,11 +262,7 @@ impl TbankHistoricalClient {
             let share = response
                 .instrument
                 .context("ShareBy returned no instrument")?;
-            return resolved_from_metadata(
-                &parts,
-                TbankInstrumentMetadata::from_share(&share)?,
-                "share",
-            );
+            return resolved_from_metadata(&parts, TbankInstrumentMetadata::from_share(&share)?);
         }
 
         let response = self
@@ -319,7 +314,6 @@ impl TbankHistoricalClient {
             figi: instrument.figi,
             ticker: instrument.ticker,
             class_code: instrument.class_code,
-            instrument_kind: "index".to_string(),
             lot_size: 1,
             price_precision,
             quantity_precision: DEFAULT_QUANTITY_PRECISION,
@@ -454,7 +448,6 @@ impl TbankHistoricalClient {
                     bar_type,
                     interval,
                     self.timestamp_mode,
-                    resolved.instrument_kind == "index",
                     resolved.lot_size,
                     resolved.price_precision,
                     resolved.quantity_precision,
@@ -581,13 +574,12 @@ fn resolved_from_futures_metadata(
     margin: &GetFuturesMarginResponse,
 ) -> anyhow::Result<ResolvedTbankInstrument> {
     metadata.update_futures_margin_contract(margin)?;
-    resolved_from_metadata(requested, metadata, "futures")
+    resolved_from_metadata(requested, metadata)
 }
 
 fn resolved_from_metadata(
     requested: &TbankInstrumentIdParts,
     metadata: TbankInstrumentMetadata,
-    instrument_kind: &str,
 ) -> anyhow::Result<ResolvedTbankInstrument> {
     ensure_canonical_resolution(requested, &metadata.instrument_id)?;
     Ok(ResolvedTbankInstrument {
@@ -595,7 +587,6 @@ fn resolved_from_metadata(
         figi: metadata.figi,
         ticker: metadata.ticker,
         class_code: metadata.class_code,
-        instrument_kind: instrument_kind.to_string(),
         lot_size: metadata.lot,
         price_precision: u8::try_from(metadata.price_precision)
             .context("historical instrument price precision does not fit Nautilus")?,
@@ -655,7 +646,6 @@ fn historic_candle_to_bar(
     bar_type: BarType,
     interval: TbankBarInterval,
     mode: TbankCandleTimestampMode,
-    force_zero_volume: bool,
     lot_size: u32,
     price_precision: u8,
     quantity_precision: u8,
@@ -685,11 +675,7 @@ fn historic_candle_to_bar(
             quotation_to_decimal(candle.close.as_ref().context("missing candle close")?),
             price_precision,
         )?,
-        quantity_from_lots(
-            if force_zero_volume { 0 } else { candle.volume },
-            lot_size,
-            quantity_precision,
-        )?,
+        quantity_from_lots(candle.volume, lot_size, quantity_precision)?,
         UnixNanos::from(ts_event),
         UnixNanos::from(ts_event),
     )
@@ -887,7 +873,6 @@ mod tests {
         let resolved_share = resolved_from_metadata(
             &share_parts,
             TbankInstrumentMetadata::from_share(&share).unwrap(),
-            "share",
         )
         .unwrap();
         assert_eq!(resolved_share.price_precision, 2);
@@ -998,7 +983,6 @@ mod tests {
             bar_type,
             TbankBarInterval::Min1,
             TbankCandleTimestampMode::StartAsBarStart,
-            false,
             10,
             0,
             0,
@@ -1008,6 +992,53 @@ mod tests {
         assert_eq!(bar.volume.as_f64(), 30.0);
         assert_eq!(bar.open.as_f64(), 70_000.0);
         assert_eq!(bar.open.precision, 0);
+    }
+
+    #[test]
+    fn historical_index_candle_volume_is_preserved() {
+        let instrument_id: InstrumentId = "IMOEX2.MOEX".parse().unwrap();
+        let bar_type = BarType::new(
+            instrument_id,
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            AggregationSource::External,
+        );
+        let candle = HistoricCandle {
+            open: Some(crate::grpc::generated::Quotation {
+                units: 3_000,
+                nano: 0,
+            }),
+            high: Some(crate::grpc::generated::Quotation {
+                units: 3_001,
+                nano: 0,
+            }),
+            low: Some(crate::grpc::generated::Quotation {
+                units: 2_999,
+                nano: 0,
+            }),
+            close: Some(crate::grpc::generated::Quotation {
+                units: 3_000,
+                nano: 0,
+            }),
+            volume: 3,
+            time: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+            ..HistoricCandle::default()
+        };
+
+        let bar = historic_candle_to_bar(
+            &candle,
+            bar_type,
+            TbankBarInterval::Min1,
+            TbankCandleTimestampMode::StartAsBarStart,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(bar.volume.as_f64(), 3.0);
     }
 
     #[test]
