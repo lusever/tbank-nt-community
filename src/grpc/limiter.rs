@@ -48,6 +48,8 @@ pub struct TbankRpcQuota {
 #[derive(Debug)]
 struct Bucket {
     quota: TbankRpcQuota,
+    // Built-in sandbox submit protection must not match the canonical live aliases.
+    exact_methods: bool,
     used: VecDeque<Usage>,
 }
 #[derive(Debug)]
@@ -80,25 +82,38 @@ impl PartialEq for TbankRateLimiter {
 }
 impl Eq for TbankRateLimiter {}
 impl TbankRateLimiter {
-    /// Creates an explicitly configured scope; overlapping quotas are reserved atomically.
+    /// Creates a scope; configured quotas and sandbox submit protection are reserved atomically.
     pub fn new(quotas: Vec<TbankRpcQuota>, max_queue: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(max_queue > 0, "quota queue must be bounded and nonzero");
         anyhow::ensure!(
             quotas.iter().all(|q| q.capacity > 0 && !q.window.is_zero()),
             "invalid RPC quota"
         );
+        let mut buckets = quotas
+            .into_iter()
+            .map(|quota| Bucket {
+                quota,
+                exact_methods: false,
+                used: VecDeque::new(),
+            })
+            .collect::<Vec<_>>();
+        // Sandbox responses advertise a shared `2, 2;w=1` submit limit even when
+        // GetUserTariff omits limit_per_second. Keep it in explicit scopes too.
+        buckets.push(Bucket {
+            quota: TbankRpcQuota {
+                methods: vec!["PostSandboxOrder".into(), "PostSandboxOrderAsync".into()],
+                capacity: 2,
+                window: Duration::from_secs(1),
+            },
+            exact_methods: true,
+            used: VecDeque::new(),
+        });
         Ok(Self {
             streams: Vec::new(),
             stream_admission: tokio::sync::Mutex::new(()),
             stream_queue: Arc::new(tokio::sync::Semaphore::new(max_queue)),
             state: Mutex::new(State {
-                buckets: quotas
-                    .into_iter()
-                    .map(|quota| Bucket {
-                        quota,
-                        used: VecDeque::new(),
-                    })
-                    .collect(),
+                buckets,
                 next: 0,
                 waiters: VecDeque::new(),
                 urgent_streak: 0,
@@ -242,7 +257,7 @@ impl TbankRateLimiter {
     pub(crate) fn record_discovery(&self) {
         let mut s = self.state.lock().expect("RPC quota lock poisoned");
         for b in &mut s.buckets {
-            if matches_method(&b.quota, "GetUserTariff") {
+            if matches_method(b, "GetUserTariff") {
                 b.used.push_back(Usage {
                     id: 0,
                     dispatched_at: Some(Instant::now()),
@@ -269,7 +284,7 @@ impl TbankRateLimiter {
         urgent: bool,
         deadline: Instant,
     ) -> anyhow::Result<QuotaReservation> {
-        let method = canonical_method(method_name(method));
+        let method = method_name(method).to_string();
         let id = {
             let mut s = self.state.lock().expect("RPC quota lock poisoned");
             anyhow::ensure!(
@@ -277,7 +292,9 @@ impl TbankRateLimiter {
                 "RPC quota queue is full"
             );
             anyhow::ensure!(
-                s.buckets.iter().any(|b| matches_method(&b.quota, &method)),
+                s.buckets
+                    .iter()
+                    .any(|b| !b.exact_methods && matches_method(b, &method)),
                 "broker quota is unknown for RPC {method}"
             );
             s.next = s.next.checked_add(1).expect("quota ticket overflow");
@@ -306,7 +323,7 @@ impl TbankRateLimiter {
                 let eligible = |m: &str| {
                     s.buckets
                         .iter()
-                        .all(|b| !matches_method(&b.quota, m) || b.used.len() < b.quota.capacity)
+                        .all(|b| !matches_method(b, m) || b.used.len() < b.quota.capacity)
                 };
                 let prefer_urgent = s.urgent_streak < 8;
                 let selected = s
@@ -318,7 +335,7 @@ impl TbankRateLimiter {
                 let mut wake = deadline;
                 let mut available = true;
                 for b in &s.buckets {
-                    if matches_method(&b.quota, &method) && b.used.len() >= b.quota.capacity {
+                    if matches_method(b, &method) && b.used.len() >= b.quota.capacity {
                         available = false;
                         if let Some(expires) = b
                             .used
@@ -332,7 +349,7 @@ impl TbankRateLimiter {
                 }
                 if selected == Some(id) && available {
                     for b in &mut s.buckets {
-                        if matches_method(&b.quota, &method) {
+                        if matches_method(b, &method) {
                             b.used.push_back(Usage {
                                 id,
                                 dispatched_at: None,
@@ -405,7 +422,12 @@ impl Drop for Ticket {
         self.limiter.changed.notify_waiters();
     }
 }
-fn matches_method(q: &TbankRpcQuota, method: &str) -> bool {
+fn matches_method(bucket: &Bucket, method: &str) -> bool {
+    let q = &bucket.quota;
+    if bucket.exact_methods {
+        return q.methods.iter().any(|m| m == method);
+    }
+    let method = canonical_method(method);
     q.methods.is_empty()
         || q.methods
             .iter()
@@ -645,6 +667,72 @@ mod tests {
         limiter
             .reserve(method, true, Instant::now() + Duration::from_millis(20))
             .await
+    }
+
+    #[tokio::test]
+    async fn sandbox_mixed_submits_share_a_sliding_second_without_limiting_live() {
+        let limiter = tariff_limiter(vec![sandbox_service_limit(200, None)]);
+        let first = Instant::now();
+        admit(&limiter, "SandboxService/PostSandboxOrder")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = Instant::now();
+        admit(&limiter, "SandboxService/PostSandboxOrderAsync")
+            .await
+            .unwrap();
+        // Live aliases retain their tariff admission and do not spend sandbox slots.
+        for method in ["PostOrder", "PostOrderAsync", "PostOrder"] {
+            admit(&limiter, method).await.unwrap();
+        }
+        assert!(
+            admit(&limiter, "PostSandboxOrderAsync")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        limiter
+            .reserve("PostSandboxOrderAsync", false, deadline)
+            .await
+            .unwrap();
+        assert!(first.elapsed() >= Duration::from_secs(1));
+        limiter
+            .reserve("PostSandboxOrder", false, deadline)
+            .await
+            .unwrap();
+        assert!(second.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn sandbox_submit_protection_keeps_stricter_tariff_limits_and_unknown_methods() {
+        let limiter = tariff_limiter(vec![sandbox_service_limit(1, None)]);
+        admit(&limiter, "PostSandboxOrder").await.unwrap();
+        assert!(
+            admit(&limiter, "PostSandboxOrderAsync")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        let limiter = tariff_limiter(vec![sandbox_service_limit(200, Some(1))]);
+        admit(&limiter, "PostSandboxOrderAsync").await.unwrap();
+        assert!(
+            admit(&limiter, "PostSandboxOrder")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        let limiter = Arc::new(TbankRateLimiter::new(vec![quota(&["GetOrders"], 10)], 8).unwrap());
+        assert!(
+            admit(&limiter, "PostSandboxOrder")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unknown")
+        );
     }
 
     #[tokio::test]

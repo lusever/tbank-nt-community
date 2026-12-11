@@ -1831,10 +1831,12 @@ impl SandboxTestAccount {
         body: std::result::Result<Result<()>, Box<dyn std::any::Any + Send>>,
     ) -> Result<()> {
         let cleanup = async {
-            // This account belongs entirely to the test. Cancel all ordinary orders in one RPC,
-            // then reconcile the acknowledgement before considering the account safe to close.
-            self.cancel_orders(generated::CancelOrdersRequest::default())
-                .await?;
+            // This account belongs entirely to the test. Avoid requiring bulk cancellation when
+            // the scenario has already canceled every ordinary order individually.
+            if !self.orders().await?.is_empty() {
+                self.cancel_orders(generated::CancelOrdersRequest::default())
+                    .await?;
+            }
             self.expect_active(&[]).await?;
             ensure!(
                 self.unresolved.is_empty(),
@@ -2598,17 +2600,13 @@ async fn sandbox_dfa_candles() -> Result<()> {
     };
     let mut checked = 0;
     // History does not require current trade availability. Prefer instruments whose lifetime
-    // overlaps this window, and stop as soon as a populated history is found.
-    for instrument in instruments
-        .iter()
-        .filter(|dfa| {
-            !dfa.uid.is_empty()
-                && dfa
-                    .maturity_date
-                    .is_none_or(|date| date.seconds == 0 || date.seconds >= from.seconds)
-        })
-        .take(32)
-    {
+    // overlaps this window; catalog order does not indicate which instruments have candle data.
+    for instrument in instruments.iter().filter(|dfa| {
+        !dfa.uid.is_empty()
+            && dfa
+                .maturity_date
+                .is_none_or(|date| date.seconds == 0 || date.seconds >= from.seconds)
+    }) {
         checked += 1;
         let candles = call(
             "MarketDataService.GetCandles(DFA)",
@@ -2665,7 +2663,7 @@ async fn sandbox_dfa_candles() -> Result<()> {
         return Ok(());
     }
     bail!(
-        "no populated DFA candle history in the {checked} sampled instruments; candle validation was not completed"
+        "no populated DFA candle history among {checked} eligible instruments; candle validation was not completed"
     )
 }
 

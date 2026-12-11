@@ -580,6 +580,79 @@ impl Drop for RpcBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn mixed_sandbox_submits_use_one_window_across_generated_clients_and_scopes() {
+        use crate::grpc::{
+            TbankAuthInterceptor, TbankGrpcClients,
+            generated::{
+                PostOrderAsyncRequest, PostOrderRequest, users_service_server::UsersServiceServer,
+            },
+            limiter::{TbankRateLimiter, TbankRpcQuota},
+        };
+        use nautilus_core::string::secret::SecretString;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(UsersServiceServer::new(crate::testing::QuotaUsersService))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let channel = Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        for explicit in [false, true] {
+            let scope = explicit.then(|| {
+                Arc::new(
+                    TbankRateLimiter::new(
+                        vec![TbankRpcQuota {
+                            methods: vec!["PostOrder".into(), "PostOrderAsync".into()],
+                            capacity: 200,
+                            window: Duration::from_secs(60),
+                        }],
+                        8,
+                    )
+                    .unwrap(),
+                )
+            });
+            let auth = TbankAuthInterceptor::new(Arc::new(SecretString::from(format!(
+                "mixed-sandbox-submit-test-{explicit}"
+            ))))
+            .unwrap();
+            let mut sync = TbankGrpcClients::new_with_quota_scope(
+                channel.clone(),
+                auth.clone(),
+                scope.clone(),
+            );
+            let mut asynchronous =
+                TbankGrpcClients::new_with_quota_scope(channel.clone(), auth, scope);
+            let first = tokio::time::Instant::now();
+            // The mock server rejects sandbox RPCs. Dispatch still spends quota, including
+            // validation failures, exactly as the broker did in the original mixed burst.
+            for _ in 0..2 {
+                let error = sync
+                    .sandbox
+                    .post_sandbox_order(PostOrderRequest::default())
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), tonic::Code::Unimplemented);
+            }
+            let error = asynchronous
+                .sandbox
+                .post_sandbox_order_async(PostOrderAsyncRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+            assert!(first.elapsed() >= Duration::from_secs(1));
+        }
+    }
+
     struct Trailers {
         status: &'static str,
         sent: bool,
