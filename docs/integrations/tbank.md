@@ -1,7 +1,7 @@
 # T-Bank adapter capability matrix
 
-This matrix describes `tbank-nt-community` `0.5.0` with NautilusTrader
-`v2.0.0rc9`.
+This matrix describes `tbank-nt-community` Unreleased with NautilusTrader
+`v2.0.0rc10`.
 
 ## Instruments and data
 
@@ -16,7 +16,7 @@ This matrix describes `tbank-nt-community` `0.5.0` with NautilusTrader
 | External bars | Supported | Sparse streamed candles; pre-ACK data is buffered, an acknowledged stream opens before startup/reconnect `GetCandles` recovery, and all recovery shares one request limiter |
 | Historical bars | Supported | One `BarType` per `RequestBars`; use `request_group` to track multiple requests |
 | Historical trades | Limited | `RequestTrades` supports instrument lists within the last hour; `limit` requires one instrument |
-| History catalog write-back | Limited | `update_catalog=true` supports verified external LAST bars through the Nautilus `DataEngine` with `streaming`. Parquet rc9 records empty coverage adjacent to an existing file. Trade history cannot certify complete coverage. |
+| History catalog write-back | Limited | `update_catalog=true` supports verified external LAST bars through the Nautilus `DataEngine` with `streaming`. Parquet rc10 records empty coverage adjacent to an existing file. Trade history cannot certify complete coverage. |
 | Archive/catalog downloader | Not provided | Archive ingestion and catalog policy belong in consumers |
 | OTC, dealer, ETF, bonds, currencies | Not supported | These instrument families remain outside the adapter scope |
 

@@ -802,7 +802,7 @@ async fn parquet_write_error_reaches_the_requester() {
 }
 
 #[tokio::test]
-async fn parquet_rc9_cannot_record_a_standalone_empty_window() {
+async fn parquet_cannot_record_a_standalone_empty_window() {
     let start = jiff::Timestamp::from_second(1_700_000_000).unwrap();
     let end = start
         .checked_add(jiff::SignedDuration::from_secs(60))

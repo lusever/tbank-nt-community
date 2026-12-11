@@ -19,7 +19,7 @@ Rust-нативный адаптер API T-Bank Invest для NautilusTrader.
 
 | tbank-nt-community | NautilusTrader | Rust | Контракты T-Bank |
 | --- | --- | --- | --- |
-| Рабочая версия (Unreleased) | `v2.0.0rc9` | `1.99.1` | Release 1.55 |
+| Рабочая версия (Unreleased) | `v2.0.0rc10` | `1.100.0` | Release 1.55 |
 | Тег `v0.5.0` | `v2.0.0rc9` | `1.99.1` | Release 1.51 |
 | Тег `v0.4.0` | `v2.0.0rc7` | `1.99.0` | Release 1.51 |
 
@@ -65,7 +65,7 @@ tbank-nt-community = { path = "../nautilus-tbank" }
 tbank-nt-community = { git = "https://github.com/lusever/tbank-nt-community.git", tag = "v0.5.0" }
 ```
 
-Для версии `0.5.0` закрепите все прямые зависимости Nautilus на теге `v2.0.0rc9` и версии `=0.68.0`. Смешивание источников из registry, ветки и Git-тега может создать
+Для текущей рабочей версии закрепите все прямые зависимости Nautilus на теге `v2.0.0rc10` и версии `=0.69.0`. Для Git-тега адаптера `v0.5.0` используйте Nautilus `v2.0.0rc9` / `=0.68.0`. Смешивание источников из registry, ветки и Git-тега может создать
 несовместимые дубликаты доменных типов Nautilus.
 
 Нативные trailing stop принимают значения Nautilus `TrailingOffsetType::Price` и
@@ -171,10 +171,10 @@ let node = LiveNode::builder(trader_id, NautilusEnvironment::Sandbox)?
 `RequestFailed` с полученными строками. `DataEngine` записывает подтверждённое покрытие и возвращает
 ошибку записи вызывающему коду.
 
-Parquet-каталог rc9 учитывает проверенное пустое окно, если оно примыкает к существующему файлу.
-Для отдельного пустого окна штатный каталог rc9 не сохраняет покрытие, поэтому следующий запрос
+Parquet-каталог rc10 учитывает проверенное пустое окно, если оно примыкает к существующему файлу.
+Для отдельного пустого окна штатный каталог rc10 не сохраняет покрытие, поэтому следующий запрос
 снова обращается к брокеру.
-[Реализация Parquet-каталога rc9](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc9/crates/persistence/src/backend/parquet/catalog/store.rs#L138).
+[Реализация Parquet-каталога rc10](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc10/crates/persistence/src/backend/parquet/catalog/store.rs#L138).
 
 `GetLastTrades` не подтверждает полноту сделок в часовом окне. Если для запроса с
 `update_catalog=true` нужны данные от брокера, адаптер возвращает полученные сделки в

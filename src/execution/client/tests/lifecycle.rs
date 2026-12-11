@@ -1446,7 +1446,7 @@ async fn reset_requires_observing_session_task_failure() {
             panic!("session worker failed");
         })
         .unwrap();
-    // In rc9 the TaskRef is marked finished before the group releases its token.
+    // The TaskRef is marked finished before the group releases its token.
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while !client.task_owner.session_tasks.is_empty() {
             tokio::task::yield_now().await;
