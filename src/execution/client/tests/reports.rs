@@ -892,6 +892,41 @@ fn portfolio_account_state_uses_currency_cash_as_free_balance() {
 }
 
 #[test]
+fn portfolio_account_state_omits_complete_balance_snapshot_marker() {
+    use nautilus_model::events::account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY;
+
+    let total = MoneyValue {
+        currency: "rub".to_string(),
+        units: 100_000,
+        nano: 0,
+    };
+    for variation_margin in [
+        None,
+        Some(MoneyValue {
+            units: 50,
+            ..total.clone()
+        }),
+    ] {
+        let portfolio = PortfolioResponse {
+            account_id: "test-account".to_string(),
+            total_amount_portfolio: Some(total.clone()),
+            total_var_margin: variation_margin,
+            ..Default::default()
+        };
+        let state = super::account_state_from_portfolio(&portfolio)
+            .unwrap()
+            .expect("portfolio total produces an account state");
+        assert!(
+            state
+                .info
+                .as_ref()
+                .is_none_or(|info| !info.contains_key(BALANCES_SNAPSHOT_COMPLETE_INFO_KEY)),
+            "the portfolio total is an aggregate in the valuation currency"
+        );
+    }
+}
+
+#[test]
 fn portfolio_account_state_supports_kazakhstani_tenge() {
     let portfolio = PortfolioResponse {
         account_id: "2289788994".to_string(),
