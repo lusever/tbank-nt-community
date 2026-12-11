@@ -103,6 +103,21 @@ never wait for a future stream update. No additional freshness threshold is impo
 normalized transport model is now named `TbankWireOrderBookSnapshot` to distinguish it from
 source-specific Nautilus CustomData.
 
+## Reading recent snapshots from Cache
+
+`DataEngine` records each processed snapshot under the subscription’s full `DataType`.
+Using the two subscription keys above, read each history from the engine’s cache:
+
+```rust,ignore
+let exchange_history = cache.custom_data_history(&exchange.data_type());
+let dealer_history = cache.custom_data_history(&dealer.data_type());
+```
+
+Each history holds up to `CacheConfig::data_capacity` snapshots in memory, most recently
+inserted first. Equal broker timestamps across sources are preserved. A key has an empty
+history until its first snapshot arrives. Use `cache.custom_data(&dealer.data_type())` when
+only the latest dealer snapshot is needed.
+
 ## Recording and replay
 
 Every writer and fresh reader process must call `register_tbank_custom_data()`. JSON and Arrow

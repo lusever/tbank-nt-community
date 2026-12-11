@@ -66,7 +66,7 @@ fn verify(path: &Path) -> anyhow::Result<()> {
         }
     }
     use nautilus_common::{
-        cache::Cache,
+        cache::{Cache, config::CacheConfig},
         clock::VirtualClock,
         msgbus::{self, MessageBus, stubs::get_any_saving_handler, switchboard},
     };
@@ -79,9 +79,16 @@ fn verify(path: &Path) -> anyhow::Result<()> {
         None,
     )
     .register_message_bus();
+    let cache = Rc::new(RefCell::new(Cache::new(
+        Some(CacheConfig {
+            data_capacity: 2,
+            ..Default::default()
+        }),
+        None,
+    )));
     let mut engine = nautilus_data::engine::DataEngine::new(
         Rc::new(RefCell::new(VirtualClock::new())),
-        Rc::new(RefCell::new(Cache::default())),
+        Rc::clone(&cache),
         None,
     );
     let mut sinks = Vec::new();
@@ -104,6 +111,14 @@ fn verify(path: &Path) -> anyhow::Result<()> {
     }
     anyhow::ensure!(engine.data_count() == 6, "replay lost records");
     for (source, sink) in sinks {
+        let data_type = key(source).data_type();
+        let cache = cache.borrow();
+        assert_eq!(
+            cache.custom_data_history(&data_type),
+            [snapshot(source, 3), snapshot(source, 2)],
+            "unexpected cache history for {source:?}"
+        );
+        assert_eq!(cache.custom_data(&data_type), Some(&snapshot(source, 3)));
         let rows = sink.get_messages();
         anyhow::ensure!(
             rows.len() == 3 && rows.iter().all(|c| c.data_type == key(source).data_type()),
