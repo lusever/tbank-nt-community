@@ -8,6 +8,33 @@ use std::{
 use tokio::{sync::Notify, time::Instant};
 use tonic::Status;
 
+// The documented SandboxService quota is shared by all its unary methods:
+// https://developer.tbank.ru/invest/intro/intro/limits
+// Release 1.55 added CancelSandboxOrders before GetUserTariff listed it. Inherit only
+// groups covering the ENTIRE preceding service, never an individual CancelOrder quota.
+const SANDBOX_METHODS_BEFORE_BULK_CANCEL: &[&str] = &[
+    "OpenSandboxAccount",
+    "GetSandboxAccounts",
+    "CloseSandboxAccount",
+    "PostSandboxOrder",
+    "PostSandboxOrderAsync",
+    "ReplaceSandboxOrder",
+    "GetSandboxOrders",
+    "CancelSandboxOrder",
+    "GetSandboxOrderState",
+    "GetSandboxOrderPrice",
+    "GetSandboxPositions",
+    "GetSandboxOperations",
+    "GetSandboxOperationsByCursor",
+    "GetSandboxPortfolio",
+    "SandboxPayIn",
+    "GetSandboxWithdrawLimits",
+    "GetSandboxMaxLots",
+    "PostSandboxStopOrder",
+    "GetSandboxStopOrders",
+    "CancelSandboxStopOrder",
+];
+
 /// One quota shared by all matching RPC methods (empty methods means all RPCs).
 #[derive(Clone, Debug)]
 pub struct TbankRpcQuota {
@@ -80,7 +107,7 @@ impl TbankRateLimiter {
             max_queue,
         })
     }
-    /// Builds all minute/second shared groups from the broker's authoritative tariff.
+    /// Builds minute/second groups, including the documented SandboxService bulk-cancel member.
     pub fn from_tariff(tariff: &super::generated::GetUserTariffResponse) -> anyhow::Result<Self> {
         let mut quotas = Vec::new();
         for limit in &tariff.unary_limits {
@@ -88,7 +115,7 @@ impl TbankRateLimiter {
                 limit.limit_per_minute > 0,
                 "broker returned invalid minute quota"
             );
-            let methods = limit
+            let mut methods = limit
                 .methods
                 .iter()
                 .map(|m| method_name(m).to_string())
@@ -97,6 +124,13 @@ impl TbankRateLimiter {
                 !methods.is_empty() && methods.iter().all(|m| !m.is_empty()),
                 "broker returned quota without valid methods"
             );
+            if SANDBOX_METHODS_BEFORE_BULK_CANCEL
+                .iter()
+                .all(|known| methods.iter().any(|method| method == known))
+                && !methods.iter().any(|method| method == "CancelSandboxOrders")
+            {
+                methods.push("CancelSandboxOrders".to_string());
+            }
             quotas.push(TbankRpcQuota {
                 methods: methods.clone(),
                 capacity: usize::try_from(limit.limit_per_minute)?,
@@ -381,7 +415,13 @@ pub(crate) fn method_name(path: &str) -> &str {
     path.rsplit(['/', '.']).next().unwrap_or(path)
 }
 fn canonical_method(method: &str) -> String {
-    method.replace("Sandbox", "")
+    // Bulk cancellation belongs to different documented service quotas in sandbox and live.
+    // Do not let the sandbox compatibility rule authorize the unadvertised live RPC.
+    if method == "CancelSandboxOrders" {
+        method.to_string()
+    } else {
+        method.replace("Sandbox", "")
+    }
 }
 
 /// Sequenced transport diagnostics; a lagged broadcast receiver reports the exact lost count.
@@ -575,6 +615,128 @@ mod tests {
             capacity,
             window: Duration::from_millis(40),
         }
+    }
+
+    fn sandbox_service_limit(
+        capacity: i32,
+        per_second: Option<i32>,
+    ) -> super::super::generated::UnaryLimit {
+        super::super::generated::UnaryLimit {
+            limit_per_minute: capacity,
+            limit_per_second: per_second,
+            methods: SANDBOX_METHODS_BEFORE_BULK_CANCEL
+                .iter()
+                .map(|m| format!("tinkoff.public.invest.api.contract.v1.SandboxService/{m}"))
+                .collect(),
+        }
+    }
+
+    fn tariff_limiter(limits: Vec<super::super::generated::UnaryLimit>) -> Arc<TbankRateLimiter> {
+        Arc::new(
+            TbankRateLimiter::from_tariff(&super::super::generated::GetUserTariffResponse {
+                unary_limits: limits,
+                stream_limits: vec![],
+            })
+            .unwrap(),
+        )
+    }
+
+    async fn admit(limiter: &Arc<TbankRateLimiter>, method: &str) -> anyhow::Result<()> {
+        limiter
+            .reserve(method, true, Instant::now() + Duration::from_millis(20))
+            .await
+    }
+
+    #[tokio::test]
+    async fn sandbox_bulk_cancel_consumes_the_existing_shared_minute_quota() {
+        let limiter = tariff_limiter(vec![sandbox_service_limit(2, None)]);
+        admit(&limiter, "PostSandboxOrder").await.unwrap();
+        admit(&limiter, "CancelSandboxOrders").await.unwrap();
+        assert!(
+            admit(&limiter, "GetSandboxOrders")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        // Sandbox membership does not authorize the separate live bulk-cancel RPC.
+        assert!(
+            admit(&limiter, "CancelOrders")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unknown")
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_bulk_cancel_consumes_the_existing_shared_second_quota() {
+        let limiter = tariff_limiter(vec![sandbox_service_limit(200, Some(1))]);
+        admit(&limiter, "CancelSandboxOrder").await.unwrap();
+        assert!(
+            admit(&limiter, "CancelSandboxOrders")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_bulk_cancel_keeps_its_explicit_quota_as_well_as_the_service_quota() {
+        use super::super::generated::UnaryLimit;
+        let explicit = UnaryLimit {
+            limit_per_minute: 1,
+            limit_per_second: None,
+            methods: vec!["SandboxService/CancelSandboxOrders".into()],
+        };
+        let limiter = tariff_limiter(vec![sandbox_service_limit(3, None), explicit]);
+        admit(&limiter, "CancelSandboxOrders").await.unwrap();
+        admit(&limiter, "GetSandboxOrders").await.unwrap();
+        assert!(
+            admit(&limiter, "CancelSandboxOrders")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        admit(&limiter, "GetSandboxPositions").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_bulk_cancel_quota_does_not_bypass_a_shared_service_limit() {
+        use super::super::generated::UnaryLimit;
+        let limiter = tariff_limiter(vec![
+            sandbox_service_limit(1, None),
+            UnaryLimit {
+                limit_per_minute: 100,
+                limit_per_second: None,
+                methods: vec!["CancelSandboxOrders".into()],
+            },
+        ]);
+        admit(&limiter, "GetSandboxPositions").await.unwrap();
+        assert!(
+            admit(&limiter, "CancelSandboxOrders")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_bulk_cancel_does_not_inherit_a_partial_or_single_order_quota() {
+        let mut incomplete = sandbox_service_limit(200, None);
+        incomplete.methods.pop();
+        let limiter = tariff_limiter(vec![incomplete]);
+        admit(&limiter, "CancelSandboxOrder").await.unwrap();
+        assert!(
+            admit(&limiter, "CancelSandboxOrders")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unknown")
+        );
     }
     #[tokio::test]
     async fn external_occupancy_is_refreshed_without_replacing_local_lifetime_permits() {

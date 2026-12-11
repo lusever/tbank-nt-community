@@ -1,8 +1,8 @@
 # Explicit execution methods and independent book sources
 
-The contracts are pinned to Invest API Release_1.51 (`798f880d8010ef4fffe74d0f63d7e5a0d57f23f7`)
+The contracts are pinned to Invest API Release_1.55 (`93200781bdc857273feaae95d7be78043bee712d`)
 and NautilusTrader rc9 (`da6b57aefdd62b44f675e434ffcfefca7f4025dd`).
-No protobuf update or separate execution engine is required.
+The typed submit and book APIs below use these contracts and the standard execution engine.
 
 ## Submitting a command
 
@@ -150,6 +150,14 @@ for unary-only clients. This process-local limiter does
 not coordinate with other processes or applications. Unknown quotas fail before dispatch;
 discovery does not silently disable limits. Tariff policy is a startup snapshot; recreate the scope
 when broker limits change. The read-only `tbank_tariff` example prints limits without account IDs.
+
+Release 1.55's `CancelSandboxOrders` can be absent from `GetUserTariff`. The documented
+SandboxService limit applies to all its unary methods. The adapter therefore adds this RPC to
+each returned group covering all 20 preceding SandboxService methods. It retains the group's
+actual minute and second capacities and any additional explicit bulk-cancel quota. A partial
+group or an individual `CancelOrder` quota is insufficient for this inference. `CancelOrders`
+in the live service remains separate and requires its own advertised/explicit quota. The rule
+does not bypass admission or introduce a new independent budget.
 
 Subscribe to `grpc::limiter::subscribe_tbank_rpc_diagnostics()` before sending commands. Events
 have a shared process sequence, per-RPC correlation ID, UTC timestamp and monotonic elapsed

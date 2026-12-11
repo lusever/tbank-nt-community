@@ -115,9 +115,21 @@ operation-level fee and the adapter distributed it across multiple fills using o
 or matched execution quantity as weights; the total is venue-reported, but the per-fill shares are
 calculated.
 
-### T-Invest API 1.51 additions
+### T-Invest API 1.55 contracts
 
-The vendored contracts are pinned to T-Invest API 1.51. The crate root exports
+The vendored contracts are pinned to T-Invest API 1.55, revision
+`93200781bdc857273feaae95d7be78043bee712d` (2026-12-09). Generated clients expose
+`CancelOrders` and `CancelSandboxOrders`, order `client_info`, `GetOrderStateRequest.order_date`,
+stop-order `keep_on_position_close`, and the new bond, rating and DFA fields.
+The execution client leaves these optional request fields unset and retains its existing
+per-order cancellation and reconciliation path. DFA trading is available at the contract
+layer only; the Nautilus instrument provider and execution client still support shares and futures.
+RPC capacities continue to come from `GetUserTariff`. When the broker omits
+`CancelSandboxOrders`, its membership is inferred only for groups covering the entire preceding
+SandboxService; all minute/second capacities and additional explicit RPC limits still apply.
+This sandbox compatibility rule does not authorize the separate live `CancelOrders` RPC.
+
+The crate root exports
 `TBANK_ADAPTER_CRATE_VERSION` (captured from `Cargo.toml` at compile time) and
 `TBANK_ADAPTER_GIT_REVISION` (the adapter repository's `HEAD` captured by `build.rs`). Consumers
 must bind run artifacts to the adapter revision through `TBANK_ADAPTER_GIT_REVISION` and must not

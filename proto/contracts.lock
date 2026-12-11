@@ -1,11 +1,11 @@
 source: T-Bank Invest API proto contracts
 source_url: https://opensource.tbank.ru/invest/invest-contracts.git
-downloaded_at: 2026-09-17
-source_revision: 798f880d8010ef4fffe74d0f63d7e5a0d57f23f7
-source_revision_date: 2026-09-11T08:34:16Z
-source_revision_subject: Release_1.51
+downloaded_at: 2026-12-10
+source_revision: 93200781bdc857273feaae95d7be78043bee712d
+source_revision_date: 2026-12-09T06:37:51Z
+source_revision_subject: Release_1.55
 notes:
-  - Vendored snapshot for tbank-nt-community v0.1.0.
+  - Vendored snapshot of Invest API Release 1.55.
   - File checksums are pinned in proto/contracts.sha256.
   - Update only through a separate task.
   - Official GitLab contracts include signals.proto and google/api/field_behavior.proto.

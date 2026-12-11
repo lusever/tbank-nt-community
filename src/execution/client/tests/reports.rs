@@ -3098,6 +3098,13 @@ async fn unary_order_report_keeps_canonical_stop_identity_for_child_alias() {
 
 #[tonic::async_trait]
 impl OrdersService for MockOrdersService {
+    async fn cancel_orders(
+        &self,
+        _request: Request<crate::grpc::generated::CancelOrdersRequest>,
+    ) -> std::result::Result<Response<crate::grpc::generated::CancelOrdersResponse>, Status> {
+        Err(Status::unimplemented("bulk cancellation is not used by the execution client"))
+    }
+
     async fn post_order(
         &self,
         request: Request<PostOrderRequest>,

@@ -108,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
                         order_id: id.to_string(),
                         price_type: PriceType::Currency as i32,
                         order_id_type: Some(OrderIdType::Exchange as i32),
+                        order_date: None,
                     },
                     timeout,
                 ))
@@ -136,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
                         order_id: operation_id.clone(),
                         price_type: PriceType::Currency as i32,
                         order_id_type: Some(kind as i32),
+                        order_date: None,
                     },
                     timeout,
                 ))

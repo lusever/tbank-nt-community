@@ -204,6 +204,7 @@ impl TbankBrokerClient {
                 order_id: id.into(),
                 order_id_type: Some(id_type as i32),
                 price_type: g::PriceType::Currency as i32,
+                order_date: None,
             },
             self.timeout,
         );

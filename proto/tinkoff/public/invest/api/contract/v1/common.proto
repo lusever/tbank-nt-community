@@ -5,7 +5,7 @@ package tinkoff.public.invest.api.contract.v1;
 option go_package = "./;investapi";
 option java_package = "ru.tinkoff.piapi.contract.v1";
 option java_multiple_files = true;
-option csharp_namespace = "Tinkoff.InvestApi.V1";
+option csharp_namespace = "TTech.InvestApi.V1";
 option objc_class_prefix = "TIAPI";
 option php_namespace = "Tinkoff\\Invest\\V1";
 
@@ -30,7 +30,7 @@ enum InstrumentType {
 //Статус запрашиваемых инструментов.
 enum InstrumentStatus {
   INSTRUMENT_STATUS_UNSPECIFIED = 0; //Значение не определено.
-  INSTRUMENT_STATUS_BASE = 1; //По умолчанию — базовый список инструментов, которыми можно торговать через T-Invest API. Сейчас списки доступных бумаг в API и других интерфейсах совпадают — кроме внебиржевых бумаг, но в будущем списки могут различаться.
+  INSTRUMENT_STATUS_BASE = 1; //По умолчанию — базовый список инструментов, которыми можно торговать через API для Т-Банк Инвестиций. Сейчас списки доступных бумаг в API и других интерфейсах совпадают — кроме внебиржевых бумаг, но в будущем списки могут различаться.
   INSTRUMENT_STATUS_ALL = 2; //Список всех инструментов.
 }
 
@@ -84,7 +84,7 @@ message PingRequest {
 }
 
 message PingDelaySettings {
-  optional int32 ping_delay_ms = 15; //Задержка (пинг) сообщений:  5000–180 000 миллисекунд. Значение по умолчанию — 120 000.
+  optional int32 ping_delay_ms = 15; //Задержка (пинг) сообщений:  5000–180 000 миллисекунд. Значение по умолчанию — 60 000.
 }
 
 //Проверка активности стрима.

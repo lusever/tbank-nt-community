@@ -5,7 +5,8 @@
 )]
 
 use std::{
-    cell::RefCell, env, future::Future, panic::AssertUnwindSafe, rc::Rc, sync::Arc, time::Duration,
+    cell::RefCell, collections::HashSet, env, future::Future, panic::AssertUnwindSafe, rc::Rc,
+    sync::Arc, time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -44,7 +45,10 @@ use tbank_nt_community::{
             DEFAULT_REQUEST_TIMEOUT, MOEX, RUB_CURRENCY, SANDBOX_ENDPOINT, SANDBOX_TOKEN_ENV,
             SPBFUT_CLASS_CODE, TQBR_CLASS_CODE,
         },
-        decimal::{decimal_to_money_value, money_value_to_decimal, quotation_to_decimal},
+        decimal::{
+            decimal_to_money_value, decimal_to_quotation, money_value_to_decimal,
+            quotation_to_decimal,
+        },
     },
     config::{TbankEnvironment, TbankExecutionClientConfig},
     execution::{
@@ -89,6 +93,8 @@ const SANDBOX_FUTURES_INSTRUMENT_ENV: &str = "TBANK_SANDBOX_FUTURES_INSTRUMENT";
 const DEFAULT_TEST_INSTRUMENT: &str = "SBER_TQBR.MOEX";
 const EXPECTED_SANDBOX_ENDPOINT: &str = "https://sandbox-invest-public-api.tbank.ru:443";
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+const SANDBOX_RPC_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SANDBOX_RPC_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Clients = TbankGrpcClients<TbankAuthInterceptor>;
 
@@ -428,8 +434,14 @@ fn init_sandbox_tracing() {
 }
 
 fn sanitize_status(status: &Status, request_type: &str, env: &SandboxEnv) -> String {
+    // Preserve numeric broker codes and a known local classification without echoing messages
+    // or metadata that may contain credentials/account identity.
+    let broker_code = status.message().parse::<u32>().ok();
+    let quota_unknown = status
+        .message()
+        .starts_with("broker quota is unknown for RPC ");
     format!(
-        "sandbox request failed: request_type={request_type} code={} token_present=true account_id_present={} endpoint_host=sandbox-invest-public-api.tbank.ru",
+        "sandbox request failed: request_type={request_type} grpc_code={:?} broker_code={broker_code:?} quota_unknown={quota_unknown} token_present=true account_id_present={} endpoint_host=sandbox-invest-public-api.tbank.ru",
         status.code(),
         env.account_id.is_some()
     )
@@ -1452,6 +1464,446 @@ fn timestamp_plus_seconds(timestamp: &Timestamp, seconds: i64) -> Timestamp {
     }
 }
 
+/// Never retries a mutation. A failed/ambiguous submission keeps its request ID for diagnosis.
+struct SandboxTestAccount {
+    env: SandboxEnv,
+    clients: Clients,
+    id: String,
+    name: String,
+    unresolved: HashSet<String>,
+}
+
+impl SandboxTestAccount {
+    fn submission_result<T>(
+        &mut self,
+        result: std::result::Result<Response<T>, Status>,
+        request_id: &str,
+        operation: &str,
+    ) -> Result<T> {
+        if result.as_ref().is_err_and(|s| {
+            matches!(
+                s.code(),
+                tonic::Code::InvalidArgument
+                    | tonic::Code::Unauthenticated
+                    | tonic::Code::PermissionDenied
+                    | tonic::Code::Unimplemented
+            )
+        }) {
+            // These authoritative rejections cannot create an order. Transport/timeouts and
+            // other statuses stay unresolved; cleanup must preserve the account for inspection.
+            self.unresolved.remove(request_id);
+        }
+        result
+            .map(Response::into_inner)
+            .map_err(|status| anyhow!(sanitize_status(&status, operation, &self.env)))
+            .with_context(|| format!("submit_request_id={request_id}"))
+    }
+    async fn open(label: &str) -> Result<Self> {
+        // Credentials AND the configured account must work before provisioning a test account.
+        require_sandbox_preflight().await?;
+        let (mut env, mut clients) = sandbox_context().await?;
+        let name = format!("sandbox-{label}-{}", Uuid::new_v4());
+        let response = call(
+            "SandboxService.OpenSandboxAccount",
+            &env,
+            clients.sandbox.open_sandbox_account(with_timeout(
+                generated::OpenSandboxAccountRequest {
+                    name: Some(name.clone()),
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?;
+        ensure!(
+            !response.account_id.is_empty(),
+            "OpenSandboxAccount returned no account identity"
+        );
+        let id = response.account_id;
+        env.account_id = Some(id.clone());
+        Ok(Self {
+            env,
+            clients,
+            id,
+            name,
+            unresolved: HashSet::new(),
+        })
+    }
+
+    async fn fund(&mut self, amount: Decimal) -> Result<()> {
+        call(
+            "SandboxService.SandboxPayIn",
+            &self.env,
+            self.clients.sandbox.sandbox_pay_in(with_timeout(
+                generated::SandboxPayInRequest {
+                    account_id: self.id.clone(),
+                    amount: Some(decimal_to_money_value(RUB_CURRENCY, amount)?),
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn orders(&mut self) -> Result<Vec<generated::OrderState>> {
+        Ok(call(
+            "SandboxService.GetSandboxOrders",
+            &self.env,
+            self.clients.sandbox.get_sandbox_orders(with_timeout(
+                generated::GetOrdersRequest {
+                    account_id: self.id.clone(),
+                    advanced_filters: None,
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?
+        .orders)
+    }
+
+    async fn state(
+        &mut self,
+        id: &str,
+        kind: generated::OrderIdType,
+        date: Option<Timestamp>,
+    ) -> Result<generated::OrderState> {
+        let deadline = tokio::time::Instant::now() + SANDBOX_RPC_SETTLE_TIMEOUT;
+        loop {
+            let result = self
+                .clients
+                .sandbox
+                .get_sandbox_order_state(with_timeout(
+                    generated::GetOrderStateRequest {
+                        account_id: self.id.clone(),
+                        order_id: id.to_string(),
+                        order_id_type: Some(kind as i32),
+                        price_type: generated::PriceType::Currency as i32,
+                        order_date: date,
+                    },
+                    DEFAULT_REQUEST_TIMEOUT,
+                ))
+                .await;
+            match result {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status)
+                    if status.code() == tonic::Code::NotFound
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(SANDBOX_RPC_POLL_INTERVAL).await;
+                }
+                Err(status) => {
+                    return Err(anyhow!(sanitize_status(
+                        &status,
+                        "SandboxService.GetSandboxOrderState",
+                        &self.env
+                    )))
+                    .with_context(|| format!("order_lookup_id={id} id_type={kind:?}"));
+                }
+            }
+        }
+    }
+
+    async fn submit(
+        &mut self,
+        instrument: &str,
+        direction: generated::OrderDirection,
+        price: Option<Decimal>,
+        asynchronous: bool,
+        info: &str,
+    ) -> Result<generated::OrderState> {
+        let request_id = order_request_id();
+        self.unresolved.insert(request_id.clone());
+        let request = generated::PostOrderRequest {
+            account_id: self.id.clone(),
+            instrument_id: instrument.to_string(),
+            quantity: 1,
+            direction: direction as i32,
+            order_type: if price.is_some() {
+                generated::OrderType::Limit
+            } else {
+                generated::OrderType::Market
+            } as i32,
+            price: price.map(decimal_to_quotation).transpose()?,
+            order_id: request_id.clone(),
+            // Explicit DAY is rejected for DFA (30254). The unspecified value defaults to DAY
+            // for ordinary shares, so the same fixture can leave this optional parameter unset.
+            time_in_force: generated::TimeInForceType::TimeInForceUnspecified as i32,
+            price_type: generated::PriceType::Currency as i32,
+            client_info: Some(info.to_string()),
+            ..Default::default()
+        };
+        if asynchronous {
+            let result = self
+                .clients
+                .sandbox
+                .post_sandbox_order_async(with_timeout(
+                    generated::PostOrderAsyncRequest {
+                        account_id: request.account_id,
+                        instrument_id: request.instrument_id,
+                        quantity: request.quantity,
+                        direction: request.direction,
+                        order_type: request.order_type,
+                        price: request.price,
+                        order_id: request.order_id,
+                        time_in_force: None,
+                        price_type: Some(request.price_type),
+                        client_info: request.client_info,
+                        ..Default::default()
+                    },
+                    DEFAULT_REQUEST_TIMEOUT,
+                ))
+                .await;
+            let response = self.submission_result(
+                result,
+                &request_id,
+                "SandboxService.PostSandboxOrderAsync",
+            )?;
+            ensure!(
+                response.order_request_id == request_id,
+                "async response lost request ID {request_id}"
+            );
+        } else {
+            let result = self
+                .clients
+                .sandbox
+                .post_sandbox_order(with_timeout(request, DEFAULT_REQUEST_TIMEOUT))
+                .await;
+            let response =
+                self.submission_result(result, &request_id, "SandboxService.PostSandboxOrder")?;
+            ensure!(
+                !response.order_id.is_empty(),
+                "submit returned no order ID: request_id={request_id}"
+            );
+        }
+        let deadline = tokio::time::Instant::now() + SANDBOX_RPC_SETTLE_TIMEOUT;
+        loop {
+            let state = self
+                .state(&request_id, generated::OrderIdType::Request, None)
+                .await?;
+            self.unresolved.remove(&request_id);
+            let status =
+                generated::OrderExecutionReportStatus::try_from(state.execution_report_status)?;
+            ensure!(
+                status != generated::OrderExecutionReportStatus::ExecutionReportStatusRejected,
+                "broker rejected request_id={request_id} order_id={}",
+                state.order_id
+            );
+            if price.is_some() {
+                ensure!(
+                    state.lots_executed == 0
+                        && status
+                            == generated::OrderExecutionReportStatus::ExecutionReportStatusNew,
+                    "limit fixture did not rest: request_id={request_id} order_id={} status={status:?} executed={}",
+                    state.order_id,
+                    state.lots_executed
+                );
+                return Ok(state);
+            }
+            if status == generated::OrderExecutionReportStatus::ExecutionReportStatusFill {
+                ensure!(
+                    state.lots_executed == 1,
+                    "market order did not fill one lot: request_id={request_id}"
+                );
+                return Ok(state);
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "market fill timeout: request_id={request_id} order_id={}",
+                state.order_id
+            );
+            tokio::time::sleep(SANDBOX_RPC_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
+        call(
+            "SandboxService.CancelSandboxOrder",
+            &self.env,
+            self.clients.sandbox.cancel_sandbox_order(with_timeout(
+                generated::CancelOrderRequest {
+                    account_id: self.id.clone(),
+                    order_id: order_id.to_string(),
+                    order_id_type: Some(generated::OrderIdType::Exchange as i32),
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn cancel_orders(&mut self, mut request: generated::CancelOrdersRequest) -> Result<()> {
+        ensure!(
+            request.account_id.is_empty() || request.account_id == self.id,
+            "cancellation request targets a different sandbox account"
+        );
+        request.account_id = self.id.clone();
+        if request.idempotency_key.is_empty() {
+            request.idempotency_key = order_request_id();
+        }
+        let key = request.idempotency_key.clone();
+        let response = call(
+            "SandboxService.CancelSandboxOrders",
+            &self.env,
+            self.clients
+                .sandbox
+                .cancel_sandbox_orders(with_timeout(request, DEFAULT_REQUEST_TIMEOUT)),
+        )
+        .await
+        .with_context(|| format!("cancel_request_id={key}"))?;
+        ensure!(
+            response.order_request_id == key,
+            "CancelSandboxOrders lost idempotency key {key}"
+        );
+        Ok(())
+    }
+
+    async fn expect_active(&mut self, expected: &[&str]) -> Result<()> {
+        let expected: HashSet<_> = expected.iter().copied().collect();
+        let deadline = tokio::time::Instant::now() + SANDBOX_RPC_SETTLE_TIMEOUT;
+        loop {
+            let orders = self.orders().await?;
+            let actual: HashSet<_> = orders.iter().map(|o| o.order_id.as_str()).collect();
+            if actual == expected {
+                return Ok(());
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "active order set mismatch: expected={expected:?} actual={actual:?}"
+            );
+            tokio::time::sleep(SANDBOX_RPC_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn stops(&mut self) -> Result<Vec<generated::StopOrder>> {
+        Ok(call(
+            "SandboxService.GetSandboxStopOrders",
+            &self.env,
+            self.clients.sandbox.get_sandbox_stop_orders(with_timeout(
+                generated::GetStopOrdersRequest {
+                    account_id: self.id.clone(),
+                    status: StopOrderStatusOption::StopOrderStatusActive as i32,
+                    ..Default::default()
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?
+        .stop_orders)
+    }
+
+    async fn assert_flat(&mut self) -> Result<()> {
+        let positions = call(
+            "SandboxService.GetSandboxPositions",
+            &self.env,
+            self.clients.sandbox.get_sandbox_positions(with_timeout(
+                PositionsRequest {
+                    account_id: self.id.clone(),
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?;
+        ensure!(
+            !positions.limits_loading_in_progress,
+            "sandbox position limits still loading"
+        );
+        ensure!(
+            positions
+                .securities
+                .iter()
+                .all(|p| p.balance == 0 && p.blocked == 0)
+                && positions
+                    .futures
+                    .iter()
+                    .all(|p| p.balance == 0 && p.blocked == 0)
+                && positions
+                    .options
+                    .iter()
+                    .all(|p| p.balance == 0 && p.blocked == 0),
+            "test account has a residual position; preserved for reconciliation"
+        );
+        Ok(())
+    }
+
+    async fn finish(
+        mut self,
+        body: std::result::Result<Result<()>, Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        let cleanup = async {
+            // This account belongs entirely to the test. Cancel all ordinary orders in one RPC,
+            // then reconcile the acknowledgement before considering the account safe to close.
+            self.cancel_orders(generated::CancelOrdersRequest::default())
+                .await?;
+            self.expect_active(&[]).await?;
+            ensure!(
+                self.unresolved.is_empty(),
+                "unresolved submit request IDs: {:?}",
+                self.unresolved
+            );
+            ensure!(
+                self.stops().await?.is_empty(),
+                "test account has residual active stops"
+            );
+            self.assert_flat().await?;
+            call(
+                "SandboxService.CloseSandboxAccount",
+                &self.env,
+                self.clients.sandbox.close_sandbox_account(with_timeout(
+                    generated::CloseSandboxAccountRequest {
+                        account_id: self.id.clone(),
+                    },
+                    DEFAULT_REQUEST_TIMEOUT,
+                )),
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        if cleanup.is_err() {
+            // A name is a generated test label, never a broker account identifier.
+            eprintln!(
+                "SANDBOX_ACCOUNT_PRESERVED name={} unresolved_request_ids={:?}",
+                self.name, self.unresolved
+            );
+        }
+        finish_with_cleanup(body, cleanup).await
+    }
+}
+
+async fn funded_share_fixture(
+    account: &mut SandboxTestAccount,
+) -> Result<(InstrumentMeta, Decimal)> {
+    let instrument = load_instrument(&account.env, &mut account.clients).await?;
+    ensure!(
+        !instrument.is_futures,
+        "Sandbox order fixtures require a RUB share"
+    );
+    let status = trading_status(
+        &account.env,
+        &mut account.clients,
+        &instrument.instrument_uid,
+    )
+    .await?;
+    ensure!(
+        status.api_trade_available_flag
+            && status.limit_order_available_flag
+            && status.market_order_available_flag,
+        "configured share is not available for sandbox order acceptance"
+    );
+    let price = last_price(
+        &account.env,
+        &mut account.clients,
+        &instrument.instrument_uid,
+    )
+    .await?;
+    ensure!(price > Decimal::ZERO, "share last price must be positive");
+    account
+        .fund(price * Decimal::from(instrument.lot) * Decimal::from(20))
+        .await?;
+    Ok((instrument, price))
+}
+
 struct CleanupGuard {
     env: SandboxEnv,
     clients: Clients,
@@ -2041,6 +2493,320 @@ async fn sandbox_00_preflight() -> Result<()> {
     require_sandbox_preflight().await
 }
 
+#[cfg(feature = "sandbox-tests")]
+#[tokio::test]
+#[ignore]
+async fn sandbox_bond_metadata() -> Result<()> {
+    require_sandbox_preflight().await?;
+    let (env, mut clients) = sandbox_context().await?;
+    let bonds = call(
+        "InstrumentsService.Bonds",
+        &env,
+        clients.instruments.bonds(with_timeout(
+            generated::InstrumentsRequest {
+                instrument_status: Some(generated::InstrumentStatus::Base as i32),
+                ..Default::default()
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?
+    .instruments;
+    ensure!(!bonds.is_empty(), "Bonds returned no instruments");
+    // A populated example is required to claim field coverage; default values prove nothing.
+    let examples = [
+        (
+            "indexed_nominal_flag",
+            bonds.iter().find(|b| b.indexed_nominal_flag),
+        ),
+        (
+            "base_type_name",
+            bonds.iter().find(|b| !b.base_type_name.is_empty()),
+        ),
+        (
+            "rate_spread_pct",
+            bonds.iter().find(|b| b.rate_spread_pct.is_some()),
+        ),
+        (
+            "press_release_link",
+            bonds
+                .iter()
+                .find(|b| b.ratings.iter().any(|r| !r.press_release_link.is_empty())),
+        ),
+    ];
+    for (field, example) in examples {
+        let Some(listed) = example else {
+            eprintln!(
+                "SANDBOX_CAPABILITY_SKIP feature=bond_{field} reason=no_populated_example_in_catalog"
+            );
+            continue;
+        };
+        let detail = call(
+            "InstrumentsService.BondBy",
+            &env,
+            clients.instruments.bond_by(with_timeout(
+                generated::InstrumentRequest {
+                    id_type: InstrumentIdType::Uid as i32,
+                    id: listed.uid.clone(),
+                    class_code: None,
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?
+        .instrument
+        .context("BondBy returned no instrument")?;
+        ensure!(
+            detail.uid == listed.uid
+                && detail.indexed_nominal_flag == listed.indexed_nominal_flag
+                && detail.base_type_name == listed.base_type_name
+                && detail.rate_spread_pct == listed.rate_spread_pct
+                && detail.ratings == listed.ratings,
+            "Bonds/BondBy metadata differs: field={field} instrument_uid={}",
+            listed.uid
+        );
+        eprintln!(
+            "SANDBOX_BOND field={field} instrument_uid={} list_and_detail=ok",
+            listed.uid
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sandbox-tests")]
+#[tokio::test]
+#[ignore]
+async fn sandbox_dfa_candles() -> Result<()> {
+    require_sandbox_preflight().await?;
+    let (env, mut clients) = sandbox_context().await?;
+    let instruments = call(
+        "InstrumentsService.Dfas(ALL)",
+        &env,
+        clients.instruments.dfas(with_timeout(
+            generated::DfasRequest {
+                instrument_status: Some(generated::InstrumentStatus::All as i32),
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?
+    .instruments;
+    let to = timestamp_now();
+    let from = Timestamp {
+        seconds: (to.seconds / SECONDS_PER_DAY - 30) * SECONDS_PER_DAY,
+        nanos: 0,
+    };
+    let mut checked = 0;
+    // History does not require current trade availability. Prefer instruments whose lifetime
+    // overlaps this window, and stop as soon as a populated history is found.
+    for instrument in instruments
+        .iter()
+        .filter(|dfa| {
+            !dfa.uid.is_empty()
+                && dfa
+                    .maturity_date
+                    .is_none_or(|date| date.seconds == 0 || date.seconds >= from.seconds)
+        })
+        .take(32)
+    {
+        checked += 1;
+        let candles = call(
+            "MarketDataService.GetCandles(DFA)",
+            &env,
+            clients.market_data.get_candles(with_timeout(
+                GetCandlesRequest {
+                    instrument_id: Some(instrument.uid.clone()),
+                    from: Some(from),
+                    to: Some(to),
+                    interval: CandleInterval::Day as i32,
+                    ..Default::default()
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )),
+        )
+        .await?
+        .candles;
+        if candles.is_empty() {
+            continue;
+        }
+        let mut previous_time = None;
+        for candle in &candles {
+            let time = candle.time.context("DFA candle timestamp missing")?;
+            ensure!(
+                time.seconds >= from.seconds
+                    && time.seconds <= to.seconds
+                    && (0..1_000_000_000).contains(&time.nanos),
+                "DFA candle timestamp outside requested window"
+            );
+            ensure!(
+                previous_time.is_none_or(|previous| previous <= time.seconds),
+                "DFA candles are out of order"
+            );
+            previous_time = Some(time.seconds);
+            let open =
+                quotation_to_decimal(candle.open.as_ref().context("DFA candle open missing")?);
+            let high =
+                quotation_to_decimal(candle.high.as_ref().context("DFA candle high missing")?);
+            let low = quotation_to_decimal(candle.low.as_ref().context("DFA candle low missing")?);
+            let close =
+                quotation_to_decimal(candle.close.as_ref().context("DFA candle close missing")?);
+            ensure!(
+                low > Decimal::ZERO && low <= open && open <= high && low <= close && close <= high,
+                "DFA candle OHLC values are inconsistent"
+            );
+            ensure!(candle.volume >= 0, "DFA candle volume is negative");
+        }
+        eprintln!(
+            "SANDBOX_DFA_CANDLES instrument_uid={} ticker={} checked={checked} candles={} timestamps=ok ohlc=ok volume=ok",
+            instrument.uid,
+            instrument.ticker,
+            candles.len()
+        );
+        return Ok(());
+    }
+    bail!(
+        "no populated DFA candle history in the {checked} sampled instruments; candle validation was not completed"
+    )
+}
+
+#[cfg(feature = "sandbox-tests")]
+#[tokio::test]
+#[ignore]
+async fn sandbox_dfa_market_data_and_order() -> Result<()> {
+    let mut account = SandboxTestAccount::open("dfa").await?;
+    let body = AssertUnwindSafe(dfa_market_data_and_order(&mut account))
+        .catch_unwind()
+        .await;
+    account.finish(body).await
+}
+
+#[cfg(feature = "sandbox-tests")]
+async fn dfa_market_data_and_order(account: &mut SandboxTestAccount) -> Result<()> {
+    let all = call(
+        "InstrumentsService.Dfas(ALL)",
+        &account.env,
+        account.clients.instruments.dfas(with_timeout(
+            generated::DfasRequest {
+                instrument_status: Some(generated::InstrumentStatus::All as i32),
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?
+    .instruments;
+    let base = call(
+        "InstrumentsService.Dfas(BASE)",
+        &account.env,
+        account.clients.instruments.dfas(with_timeout(
+            generated::DfasRequest {
+                instrument_status: Some(generated::InstrumentStatus::Base as i32),
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?
+    .instruments;
+    ensure!(
+        base.iter().all(|d| all.iter().any(|a| a.uid == d.uid)),
+        "Dfas(BASE) is not a subset of ALL"
+    );
+    ensure!(
+        base.iter()
+            .all(|d| !d.uid.is_empty() && !d.class_code.is_empty()),
+        "Dfas(BASE) returned missing UID/class_code"
+    );
+    let Some(dfa) = base.iter().find(|d| {
+        d.api_trade_available_flag
+            && d.buy_available_flag
+            && d.limit_order_available_flag
+            && d.currency.eq_ignore_ascii_case(RUB_CURRENCY)
+            && d.lot > 0
+            && !d.class_code.is_empty()
+            && matches!(
+                SecurityTradingStatus::try_from(d.trading_status),
+                Ok(SecurityTradingStatus::NormalTrading
+                    | SecurityTradingStatus::DealerNormalTrading)
+            )
+    }) else {
+        eprintln!(
+            "SANDBOX_CAPABILITY_SKIP feature=dfa_market_data_and_order reason=no_available_RUB_limit_DFA all={} base={}",
+            all.len(),
+            base.len()
+        );
+        return Ok(());
+    };
+    let detail = call(
+        "InstrumentsService.DfaBy",
+        &account.env,
+        account.clients.instruments.dfa_by(with_timeout(
+            generated::InstrumentRequest {
+                id_type: InstrumentIdType::Uid as i32,
+                id: dfa.uid.clone(),
+                class_code: None,
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?;
+    ensure!(
+        detail.uid == dfa.uid
+            && detail.class_code == dfa.class_code
+            && detail.trading_status == dfa.trading_status,
+        "DfaBy identity/class/status mismatch"
+    );
+    let last = last_price(&account.env, &mut account.clients, &dfa.uid).await?;
+    let book = call(
+        "MarketDataService.GetOrderBook(DFA)",
+        &account.env,
+        account.clients.market_data.get_order_book(with_timeout(
+            GetOrderBookRequest {
+                instrument_id: Some(dfa.uid.clone()),
+                depth: 1,
+                ..Default::default()
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?;
+    ensure!(
+        book.instrument_uid == dfa.uid,
+        "DFA order book identity mismatch"
+    );
+    ensure!(last > Decimal::ZERO, "DFA price must be positive");
+    let tick = quotation_to_decimal(
+        dfa.min_price_increment
+            .as_ref()
+            .context("DFA tick missing")?,
+    );
+    let price = floor_to_tick(last * Decimal::new(99, 2), tick)?;
+    account
+        .fund(last * Decimal::from(dfa.lot) * Decimal::from(10))
+        .await?;
+    let order = account
+        .submit(
+            &dfa.uid,
+            generated::OrderDirection::Buy,
+            Some(price),
+            false,
+            "sandbox-dfa",
+        )
+        .await?;
+    ensure!(
+        order.instrument_uid == dfa.uid,
+        "DFA order identity mismatch"
+    );
+    account.expect_active(&[&order.order_id]).await?;
+    // DFA terminal state is deliberately not queried: the API supports only active DFA orders.
+    // Keep DFA acceptance independent of the separately tested bulk-cancel RPC/tariff.
+    account.cancel_order(&order.order_id).await?;
+    account.expect_active(&[]).await?;
+    eprintln!(
+        "SANDBOX_DFA instrument_uid={} catalog_filter=ok dfa_by=ok last_price=ok book=ok limit_order=ok cancel=ok",
+        dfa.uid
+    );
+    Ok(())
+}
+
 #[cfg(all(feature = "sandbox-tests", not(feature = "sandbox-futures-tests")))]
 #[tokio::test]
 #[ignore]
@@ -2301,6 +3067,354 @@ async fn sandbox_readonly() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(feature = "sandbox-tests")]
+#[tokio::test]
+#[ignore]
+async fn sandbox_order_metadata() -> Result<()> {
+    let mut account = SandboxTestAccount::open("client-info").await?;
+    let body = AssertUnwindSafe(order_metadata(&mut account))
+        .catch_unwind()
+        .await;
+    account.finish(body).await
+}
+
+#[cfg(feature = "sandbox-tests")]
+async fn order_metadata(account: &mut SandboxTestAccount) -> Result<()> {
+    let (instrument, price) = funded_share_fixture(account).await?;
+    for asynchronous in [false, true] {
+        let info = format!(
+            "sandbox-{}-{}",
+            if asynchronous { "async" } else { "sync" },
+            Uuid::new_v4()
+        );
+        let order = account
+            .submit(
+                &instrument.instrument_uid,
+                generated::OrderDirection::Buy,
+                Some(floor_to_tick(
+                    price * Decimal::new(99, 2),
+                    instrument.min_price_increment,
+                )?),
+                asynchronous,
+                &info,
+            )
+            .await?;
+        ensure!(
+            order.client_info.as_deref() == Some(&info),
+            "GetSandboxOrderState lost client_info"
+        );
+        let date = order
+            .order_date
+            .context("order_date missing from broker state")?;
+        let dated = account
+            .state(
+                &order.order_id,
+                generated::OrderIdType::Exchange,
+                Some(date),
+            )
+            .await?;
+        ensure!(
+            dated.order_id == order.order_id
+                && dated.order_date == Some(date)
+                && dated.client_info.as_deref() == Some(&info),
+            "dated lookup returned a different order or metadata"
+        );
+        let listed = account.orders().await?;
+        ensure!(
+            listed
+                .iter()
+                .any(|o| o.order_id == order.order_id && o.client_info.as_deref() == Some(&info)),
+            "GetSandboxOrders lost client_info for {}",
+            order.order_id
+        );
+        account.cancel_order(&order.order_id).await?;
+        account.expect_active(&[]).await?;
+
+        let fill_info = format!("{info}-filled");
+        let buy = account
+            .submit(
+                &instrument.instrument_uid,
+                generated::OrderDirection::Buy,
+                None,
+                asynchronous,
+                &fill_info,
+            )
+            .await?;
+        ensure!(
+            buy.client_info.as_deref() == Some(&fill_info),
+            "filled order lost client_info"
+        );
+        account
+            .submit(
+                &instrument.instrument_uid,
+                generated::OrderDirection::Sell,
+                None,
+                asynchronous,
+                "sandbox-flat",
+            )
+            .await?;
+        let deadline = tokio::time::Instant::now() + SANDBOX_RPC_SETTLE_TIMEOUT;
+        loop {
+            let operations = call(
+                "SandboxService.GetSandboxOperationsByCursor",
+                &account.env,
+                account
+                    .clients
+                    .sandbox
+                    .get_sandbox_operations_by_cursor(with_timeout(
+                        generated::GetOperationsByCursorRequest {
+                            account_id: account.id.clone(),
+                            instrument_id: Some(instrument.instrument_uid.clone()),
+                            from: Some(timestamp_now_minus(3600)),
+                            to: Some(timestamp_now()),
+                            limit: Some(1000),
+                            ..Default::default()
+                        },
+                        DEFAULT_REQUEST_TIMEOUT,
+                    )),
+            )
+            .await?;
+            ensure!(
+                !operations.has_next,
+                "isolated operation fixture unexpectedly exceeded one page"
+            );
+            if operations.items.iter().any(|o| {
+                o.client_info.as_deref() == Some(&fill_info)
+                    && o.instrument_uid == instrument.instrument_uid
+                    && o.state == generated::OperationState::Executed as i32
+                    && o.quantity_done == i64::from(instrument.lot)
+            }) {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "GetSandboxOperationsByCursor lost client_info"
+            );
+            tokio::time::sleep(SANDBOX_RPC_POLL_INTERVAL).await;
+        }
+        eprintln!(
+            "SANDBOX_ORDER_METADATA async={asynchronous} state=ok dated_lookup=ok orders=ok operations=ok"
+        );
+    }
+    account.assert_flat().await
+}
+
+#[cfg(feature = "sandbox-tests")]
+#[tokio::test]
+#[ignore]
+async fn sandbox_bulk_cancel_quota_admission() -> Result<()> {
+    // Isolated empty account: verifies the real adapter admission path even outside trading hours.
+    let mut account = SandboxTestAccount::open("bulk-quota").await?;
+    let body = AssertUnwindSafe(async {
+        account
+            .cancel_orders(generated::CancelOrdersRequest::default())
+            .await?;
+        account.expect_active(&[]).await?;
+        eprintln!("SANDBOX_BULK_CANCEL quota_admission=ok empty_account_ack=ok");
+        Ok(())
+    })
+    .catch_unwind()
+    .await;
+    account.finish(body).await
+}
+
+#[cfg(feature = "sandbox-tests")]
+#[tokio::test]
+#[ignore]
+async fn sandbox_bulk_cancel_filters() -> Result<()> {
+    let mut account = SandboxTestAccount::open("bulk-cancel").await?;
+    let body = AssertUnwindSafe(bulk_cancel_filters(&mut account))
+        .catch_unwind()
+        .await;
+    account.finish(body).await
+}
+
+#[cfg(feature = "sandbox-tests")]
+async fn bulk_cancel_filters(account: &mut SandboxTestAccount) -> Result<()> {
+    let (instrument, price) = funded_share_fixture(account).await?;
+    let secondary = call(
+        "InstrumentsService.ShareBy",
+        &account.env,
+        account.clients.instruments.share_by(with_timeout(
+            generated::InstrumentRequest {
+                id_type: InstrumentIdType::Ticker as i32,
+                class_code: Some(TQBR_CLASS_CODE.to_string()),
+                id: if instrument.ticker == "GAZP" {
+                    "SBER"
+                } else {
+                    "GAZP"
+                }
+                .to_string(),
+            },
+            DEFAULT_REQUEST_TIMEOUT,
+        )),
+    )
+    .await?
+    .instrument
+    .context("secondary share not found")?;
+    let secondary_price = last_price(&account.env, &mut account.clients, &secondary.uid).await?;
+    account
+        .fund(secondary_price * Decimal::from(secondary.lot) * Decimal::from(10))
+        .await?;
+    account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Buy,
+            None,
+            false,
+            "bulk-sell-inventory",
+        )
+        .await?;
+    let low = floor_to_tick(price * Decimal::new(99, 2), instrument.min_price_increment)?;
+    let high = ceil_to_tick(price * Decimal::new(101, 2), instrument.min_price_increment)?;
+    let buy1 = account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Buy,
+            Some(low),
+            false,
+            "bulk-buy-1",
+        )
+        .await?;
+    let buy2 = account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Buy,
+            Some(low),
+            true,
+            "bulk-buy-2",
+        )
+        .await?;
+    let sell = account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Sell,
+            Some(high),
+            false,
+            "bulk-sell",
+        )
+        .await?;
+    let other = account
+        .submit(
+            &secondary.uid,
+            generated::OrderDirection::Buy,
+            Some(floor_to_tick(
+                secondary_price * Decimal::new(99, 2),
+                quotation_to_decimal(
+                    secondary
+                        .min_price_increment
+                        .as_ref()
+                        .context("secondary tick missing")?,
+                ),
+            )?),
+            false,
+            "bulk-other-instrument",
+        )
+        .await?;
+    account
+        .expect_active(&[
+            &buy1.order_id,
+            &buy2.order_id,
+            &sell.order_id,
+            &other.order_id,
+        ])
+        .await?;
+    account
+        .cancel_orders(generated::CancelOrdersRequest {
+            instrument_ids: vec![instrument.instrument_uid.clone()],
+            direction: Some(generated::OrderDirection::Buy as i32),
+            ..Default::default()
+        })
+        .await?;
+    account
+        .expect_active(&[&sell.order_id, &other.order_id])
+        .await?;
+    for order in [&buy1, &buy2] {
+        ensure!(
+            account
+                .state(
+                    &order.order_id,
+                    generated::OrderIdType::Exchange,
+                    order.order_date
+                )
+                .await?
+                .execution_report_status
+                == generated::OrderExecutionReportStatus::ExecutionReportStatusCancelled as i32,
+            "bulk-cancel did not cancel target {}",
+            order.order_id
+        );
+    }
+    account
+        .cancel_orders(generated::CancelOrdersRequest {
+            order_id: vec![sell.order_id.clone()],
+            order_id_type: Some(generated::OrderIdType::Exchange as i32),
+            ..Default::default()
+        })
+        .await?;
+    account.expect_active(&[&other.order_id]).await?;
+    account
+        .cancel_orders(generated::CancelOrdersRequest {
+            order_id: vec![other.order_request_id.clone()],
+            order_id_type: Some(generated::OrderIdType::Request as i32),
+            ..Default::default()
+        })
+        .await?;
+    account.expect_active(&[]).await?;
+    let final_order = account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Buy,
+            Some(low),
+            false,
+            "bulk-all",
+        )
+        .await?;
+    let request = generated::CancelOrdersRequest {
+        idempotency_key: order_request_id(),
+        ..Default::default()
+    };
+    account.cancel_orders(request.clone()).await?;
+    account.expect_active(&[]).await?;
+    account.cancel_orders(request).await?;
+    account.expect_active(&[]).await?;
+    ensure!(
+        account
+            .state(
+                &final_order.order_id,
+                generated::OrderIdType::Exchange,
+                final_order.order_date
+            )
+            .await?
+            .execution_report_status
+            == generated::OrderExecutionReportStatus::ExecutionReportStatusCancelled as i32,
+        "account-wide bulk cancel left its target open"
+    );
+    account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Sell,
+            None,
+            false,
+            "bulk-flat",
+        )
+        .await?;
+    eprintln!(
+        "SANDBOX_BULK_CANCEL instrument_and_direction=ok exchange_ids=ok request_ids=ok cancel_all=ok replay=ok negative_controls=ok"
+    );
+    account.assert_flat().await?;
+    // Leave a resting order for finish(): cleanup must cancel it before closing this account.
+    let cleanup_order = account
+        .submit(
+            &instrument.instrument_uid,
+            generated::OrderDirection::Buy,
+            Some(low),
+            false,
+            "bulk-cleanup",
+        )
+        .await?;
+    account.expect_active(&[&cleanup_order.order_id]).await
 }
 
 #[cfg(all(feature = "sandbox-tests", not(feature = "sandbox-futures-tests")))]
@@ -3191,7 +4305,12 @@ fn sandbox_redaction_diagnostics_do_not_leak_token_or_metadata() -> Result<()> {
         pay_in_rub: None,
         instrument: InstrumentSpec::from_env()?,
     };
-    let status = Status::unauthenticated("Bearer secret-sandbox-token Authorization metadata");
+    let mut status = Status::unauthenticated(
+        "Bearer secret-sandbox-token Authorization metadata sandbox-account",
+    );
+    status
+        .metadata_mut()
+        .insert("authorization", "secret-sandbox-token".parse().unwrap());
     let message = sanitize_status(&status, "UnitTest.Request", &env);
     ensure!(
         !message.contains(token_value),
@@ -3208,6 +4327,22 @@ fn sandbox_redaction_diagnostics_do_not_leak_token_or_metadata() -> Result<()> {
     ensure!(message.contains("token_present=true"));
     ensure!(message.contains("account_id_present=true"));
     ensure!(message.contains("endpoint_host=sandbox-invest-public-api.tbank.ru"));
+    ensure!(
+        !message.contains("sandbox-account"),
+        "sanitized status leaked account identity"
+    );
+    ensure!(
+        sanitize_status(&Status::invalid_argument("30099"), "UnitTest.Request", &env)
+            .contains("broker_code=Some(30099)")
+    );
+    ensure!(
+        sanitize_status(
+            &Status::resource_exhausted("broker quota is unknown for RPC CancelSandboxOrders"),
+            "UnitTest.Request",
+            &env
+        )
+        .contains("quota_unknown=true")
+    );
     Ok(())
 }
 

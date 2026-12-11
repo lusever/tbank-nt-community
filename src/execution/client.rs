@@ -3683,6 +3683,7 @@ impl TbankExecutionRuntime {
             order_id: order_id.to_string(),
             price_type: PriceType::Currency as i32,
             order_id_type: Some(order_id_type as i32),
+            order_date: None,
         };
         let request = with_timeout(request, self.rpc_request_timeout()?);
         let rpc = if self.config.environment.is_live() {

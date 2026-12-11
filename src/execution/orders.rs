@@ -289,6 +289,7 @@ pub fn build_post_order_request(
             PriceType::Currency as i32
         },
         confirm_margin_trade: order.confirm_margin_trade,
+        client_info: None,
     })
 }
 
@@ -310,6 +311,7 @@ pub fn build_post_order_async_request(
         time_in_force: Some(r.time_in_force),
         price_type: Some(r.price_type),
         confirm_margin_trade: r.confirm_margin_trade,
+        client_info: r.client_info,
     })
 }
 

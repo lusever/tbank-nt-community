@@ -187,6 +187,7 @@ pub fn build_post_stop_order_request(
         order_id: order.broker_request_id.clone(),
         confirm_margin_trade: order.confirm_margin_trade,
         instant_execution: trailing.map(|params| params.activation_price.is_none()),
+        keep_on_position_close: None,
     })
 }
 
