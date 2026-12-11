@@ -19,7 +19,7 @@ Rust-нативный адаптер API T-Bank Invest для NautilusTrader.
 
 | tbank-nt-community | NautilusTrader | Rust | Контракты T-Bank |
 | --- | --- | --- | --- |
-| Рабочая версия (Unreleased) | `v2.0.0rc10` | `1.100.0` | Release 1.55 |
+| Тег `v0.6.0` | `v2.0.0rc10` | `1.100.0` | Release 1.55 |
 | Тег `v0.5.0` | `v2.0.0rc9` | `1.99.1` | Release 1.51 |
 | Тег `v0.4.0` | `v2.0.0rc7` | `1.99.0` | Release 1.51 |
 
@@ -62,10 +62,10 @@ tbank-nt-community = { path = "../nautilus-tbank" }
 Для воспроизводимой Git-зависимости используйте неизменяемый тег релиза:
 
 ```toml
-tbank-nt-community = { git = "https://github.com/lusever/tbank-nt-community.git", tag = "v0.5.0" }
+tbank-nt-community = { git = "https://github.com/lusever/tbank-nt-community.git", tag = "v0.6.0" }
 ```
 
-Для текущей рабочей версии закрепите все прямые зависимости Nautilus на теге `v2.0.0rc10` и версии `=0.69.0`. Для Git-тега адаптера `v0.5.0` используйте Nautilus `v2.0.0rc9` / `=0.68.0`. Смешивание источников из registry, ветки и Git-тега может создать
+Для `v0.6.0` закрепите все прямые зависимости Nautilus на теге `v2.0.0rc10` и версии `=0.69.0`. Для Git-тега адаптера `v0.5.0` используйте Nautilus `v2.0.0rc9` / `=0.68.0`. Смешивание источников из registry, ветки и Git-тега может создать
 несовместимые дубликаты доменных типов Nautilus.
 
 Нативные trailing stop принимают значения Nautilus `TrailingOffsetType::Price` и
@@ -434,7 +434,7 @@ Protobuf-контракты T-Bank хранятся в `proto/`. Их исход
 независимого проекта с открытым исходным кодом и пакета crates.io. Запись о разрешении и сведения
 об атрибуции находятся в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Рабочая версия использует [Release 1.55](https://developer.tbank.ru/invest/release/latest),
+Версия `0.6.0` использует [Release 1.55](https://developer.tbank.ru/invest/release/latest),
 ревизию `93200781bdc857273feaae95d7be78043bee712d` от 9 декабря 2026 года.
 Сгенерированные gRPC-клиенты предоставляют новые поля `client_info`, `order_date`,
 `keep_on_position_close`, данные облигаций и ЦФА, методы `CancelOrders` и

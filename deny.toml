@@ -1,5 +1,10 @@
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono remains required by the adapter and its pinned dependency graph for v0.6.0" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz remains required by the pinned Arrow stack for v0.6.0" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime remains required by object_store for v0.6.0" },
+]
 
 [licenses]
 confidence-threshold = 0.8

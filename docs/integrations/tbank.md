@@ -1,6 +1,6 @@
 # T-Bank adapter capability matrix
 
-This matrix describes `tbank-nt-community` Unreleased with NautilusTrader
+This matrix describes `tbank-nt-community` `v0.6.0` with NautilusTrader
 `v2.0.0rc10`.
 
 ## Instruments and data
