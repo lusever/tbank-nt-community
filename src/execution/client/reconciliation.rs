@@ -75,8 +75,9 @@ pub(super) fn reconnect_reconciliation_error_is_transient(error: &anyhow::Error)
 }
 
 pub(super) fn reconciliation_adapter_error_is_safe_to_skip(error: &TbankAdapterError) -> bool {
+    // Only a positively identified instrument outside the adapter's scope may be omitted.
+    // Invalid or unresolved identities make an order snapshot incomplete, not authoritative.
     matches!(error, TbankAdapterError::InstrumentOutOfScope(_))
-        || TbankExecutionRuntime::metadata_error_is_event_rejection(error)
 }
 
 pub(super) fn reconnect_reconciliation_error_is_safe_to_skip(error: &anyhow::Error) -> bool {
@@ -242,11 +243,6 @@ pub(super) async fn publish_reconnect_reconciliation(
         {
             Ok(state) => {
                 known_request_ids.insert(state.order_request_id.clone());
-                query_client.record_broker_order_mapping_and_notify_cancel(
-                    TbankBrokerOrderRoute::RegularOrder,
-                    client_order_id.as_str(),
-                    state.order_id.as_str(),
-                );
                 order_states.push(state);
             }
             Err(error) if error.is_order_absent() => tracing::debug!(

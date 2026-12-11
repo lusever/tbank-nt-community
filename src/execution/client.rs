@@ -5713,29 +5713,6 @@ impl TbankExecutionRuntime {
                 activated_stop_order_id,
             )
         };
-        if let Some(client_order_id) = client_order_id.as_deref() {
-            if known_current_order_id.is_none() {
-                self.record_broker_order_mapping_and_notify_cancel(
-                    TbankBrokerOrderRoute::RegularOrder,
-                    client_order_id,
-                    state.order_id.as_str(),
-                );
-            } else if let Some(canonical_order_id) = canonical_order_id.as_deref() {
-                self.record_regular_order_alias_and_notify_cancel(
-                    client_order_id,
-                    canonical_order_id,
-                    state.order_id.as_str(),
-                );
-            }
-        } else if activated_stop_order_id.is_none() {
-            self.record_broker_order_id(
-                TbankBrokerOrderRoute::RegularOrder,
-                state.order_id.as_str(),
-            );
-        }
-        if let Some(venue_order_id) = canonical_order_id.as_deref() {
-            self.record_trade_order_mappings_from_order_state(&state, venue_order_id);
-        }
         if let Some(stop_order_id) = activated_stop_order_id.as_deref() {
             let stop = self
                 .query_stop_orders_for_reconciliation(None)
@@ -5751,7 +5728,7 @@ impl TbankExecutionRuntime {
             let metadata = self.metadata_for_stop_order(&stop).await?;
             let managed_order_type =
                 self.managed_order_type_for_client_order_id(client_order_id.as_deref());
-            return activated_stop_child_status_report_with_context(
+            let report = activated_stop_child_status_report_with_context(
                 account_id,
                 &stop,
                 &state,
@@ -5760,7 +5737,15 @@ impl TbankExecutionRuntime {
                 client_order_id.as_deref(),
                 Some(&self.instruments),
                 managed_order_type,
+            )?;
+            self.record_order_state_mappings_after_report(
+                &state,
+                client_order_id.as_deref(),
+                known_current_order_id.as_deref(),
+                canonical_order_id.as_deref(),
+                activated_stop_order_id.as_deref(),
             );
+            return Ok(report);
         }
         let metadata = self.metadata_for_order_state(&state).await?;
         let instrument_id = metadata
@@ -5770,7 +5755,7 @@ impl TbankExecutionRuntime {
         let lot_size = metadata.lot;
         let mut report = order_status_report_from_state_with_metadata(
             account_id,
-            state,
+            state.clone(),
             ts_init,
             instrument_id,
             lot_size,
@@ -5787,7 +5772,47 @@ impl TbankExecutionRuntime {
         if let Some(time_in_force) = managed_time_in_force {
             report.time_in_force = time_in_force;
         }
+        self.record_order_state_mappings_after_report(
+            &state,
+            client_order_id.as_deref(),
+            known_current_order_id.as_deref(),
+            canonical_order_id.as_deref(),
+            activated_stop_order_id.as_deref(),
+        );
         Ok(report)
+    }
+
+    fn record_order_state_mappings_after_report(
+        &mut self,
+        state: &OrderState,
+        client_order_id: Option<&str>,
+        known_current_order_id: Option<&str>,
+        canonical_order_id: Option<&str>,
+        activated_stop_order_id: Option<&str>,
+    ) {
+        if let Some(client_order_id) = client_order_id {
+            if known_current_order_id.is_none() {
+                self.record_broker_order_mapping_and_notify_cancel(
+                    TbankBrokerOrderRoute::RegularOrder,
+                    client_order_id,
+                    state.order_id.as_str(),
+                );
+            } else if let Some(canonical_order_id) = canonical_order_id {
+                self.record_regular_order_alias_and_notify_cancel(
+                    client_order_id,
+                    canonical_order_id,
+                    state.order_id.as_str(),
+                );
+            }
+        } else if activated_stop_order_id.is_none() {
+            self.record_broker_order_id(
+                TbankBrokerOrderRoute::RegularOrder,
+                state.order_id.as_str(),
+            );
+        }
+        if let Some(venue_order_id) = canonical_order_id {
+            self.record_trade_order_mappings_from_order_state(state, venue_order_id);
+        }
     }
 
     async fn resolve_activated_stop_mapping(

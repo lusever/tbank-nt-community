@@ -3545,6 +3545,139 @@ async fn repeated_nautilus_submit_reuses_deterministic_broker_request_id() {
 }
 
 #[tokio::test]
+async fn order_reconciliation_rejects_contradictory_supported_instrument_identity() {
+    let client_order_id = "524b1a03-efdd-4cd0-bd56-7cc6570c7156";
+    let broker_request_id = tbank_broker_request_id_for_client_order_id(client_order_id);
+    let state = OrderState {
+        order_id: "exchange-order-1".to_string(),
+        order_request_id: broker_request_id.clone(),
+        execution_report_status: OrderExecutionReportStatus::ExecutionReportStatusNew as i32,
+        lots_requested: 1,
+        direction: OrderDirection::Buy as i32,
+        order_type: crate::grpc::generated::OrderType::Market as i32,
+        instrument_uid: "sber-uid".to_string(),
+        ticker: "SBER".to_string(),
+        class_code: "TQBR".to_string(),
+        stages: vec![crate::grpc::generated::OrderStage {
+            trade_id: "rejected-trade-1".to_string(),
+            ..crate::grpc::generated::OrderStage::default()
+        }],
+        // The UID resolves to our cached SBER, but the broker response contradicts it.
+        figi: "different-figi".to_string(),
+        ..OrderState::default()
+    };
+    let orders = MockOrdersService::default();
+    let get_orders_response = Arc::clone(&orders.get_orders_response);
+    *orders.state_response.lock().unwrap() = Some(state.clone());
+    *orders.get_orders_response.lock().unwrap() = Some(GetOrdersResponse {
+        orders: vec![state],
+    });
+    let operations = MockOperationsService::default();
+    operations
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(GetOperationsByCursorResponse::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(crate::grpc::generated::users_service_server::UsersServiceServer::new(crate::testing::QuotaUsersService))
+            .add_service(OrdersServiceServer::new(orders))
+            .add_service(StopOrdersServiceServer::new(MockStopOrdersService::default()))
+            .add_service(OperationsServiceServer::new(operations))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let mut client = test_client(TbankExecutionClientConfig {
+        environment: TbankEnvironment::Live,
+        token: Some("test-token".into()),
+        account_id: Some("account-1".to_string()),
+        endpoint: Some(format!("http://{addr}")),
+        ..TbankExecutionClientConfig::default()
+    });
+    seed_sber_metadata(&mut client);
+    {
+        let mut index = client.runtime.broker_order_index.lock().unwrap();
+        index.record_client_order_route(TbankBrokerOrderRoute::RegularOrder, client_order_id);
+        index
+            .get_or_allocate_request_mapping(client_order_id, Some(&broker_request_id))
+            .unwrap();
+    }
+    client.connect_for_queries().await.unwrap();
+
+    let single = <TbankExecutionClient as nautilus_common::clients::ExecutionClient>::generate_order_status_report(
+        &client,
+        &order_status_report_cmd(None, Some("exchange-order-1")),
+    )
+    .await;
+    let bulk = <TbankExecutionClient as nautilus_common::clients::ExecutionClient>::generate_order_status_reports(
+        &client,
+        &GenerateOrderStatusReports::new(
+            UUID4::new(),
+            current_unix_nanos(),
+            true,
+            Some(InstrumentId::from("SBER_TQBR.MOEX")),
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    *get_orders_response.lock().unwrap() = Some(GetOrdersResponse::default());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    client.runtime.emitter.set_sender(sender);
+    let (today, _) = current_utc_day_bounds();
+    let reconnect = super::publish_reconnect_reconciliation(
+        &client.runtime,
+        &client.runtime.emitter,
+        i128::from(today.seconds) * 1_000_000_000,
+    )
+    .await;
+    server.abort();
+
+    for (path, error) in [
+        ("single", single.err()),
+        ("bulk", bulk.err()),
+        ("reconnect", reconnect.err()),
+    ] {
+        let error = error
+            .unwrap_or_else(|| panic!("{path} must reject an incomplete order snapshot"));
+        assert!(
+            matches!(
+                error.downcast_ref::<TbankAdapterError>(),
+                Some(TbankAdapterError::InvalidInstrumentIdentity(_))
+            ),
+            "{path}: {error}"
+        );
+    }
+    assert!(
+        receiver.try_recv().is_err(),
+        "failed reconnect must publish no reports"
+    );
+    let broker_order_index = client.runtime.broker_order_index.lock().unwrap();
+    assert!(
+        broker_order_index
+            .identity_for(None, Some("exchange-order-1"))
+            .is_none(),
+        "rejected order snapshot must not register its venue order ID"
+    );
+    assert!(
+        broker_order_index
+            .identity_for(Some(client_order_id), None)
+            .is_none(),
+        "rejected order snapshot must not resolve its client order mapping"
+    );
+    assert_eq!(
+        broker_order_index.venue_order_id_for_trade_id("rejected-trade-1"),
+        None,
+        "rejected order snapshot must not register its embedded trade ID"
+    );
+}
+
+#[tokio::test]
 async fn generate_order_status_report_queries_tbank_request_id_for_client_order_id() {
     let client_order_id = "524b1a03-efdd-4cd0-bd56-7cc6570c7156";
     let broker_request_id = tbank_broker_request_id_for_client_order_id(client_order_id);

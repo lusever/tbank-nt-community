@@ -2297,8 +2297,11 @@ fn reconnect_reconciliation_retries_only_transient_failures() {
     assert!(super::reconnect_reconciliation_error_is_safe_to_skip(
         &out_of_scope
     ));
-    assert!(super::reconnect_reconciliation_error_is_safe_to_skip(
+    assert!(!super::reconnect_reconciliation_error_is_safe_to_skip(
         &invalid_event
+    ));
+    assert!(!super::reconnect_reconciliation_error_is_safe_to_skip(
+        &anyhow::Error::new(TbankAdapterError::InstrumentNotFound("sber-uid".to_string()))
     ));
     assert!(!super::reconnect_reconciliation_error_is_safe_to_skip(
         &permission_denied
