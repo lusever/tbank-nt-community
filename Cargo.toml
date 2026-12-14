@@ -10,7 +10,6 @@ readme = "README.md"
 publish = false
 exclude = [".github/**", "AGENTS.md"]
 repository = "https://github.com/lusever/tbank-nt-community"
-homepage = "https://github.com/lusever/tbank-nt-community"
 documentation = "https://github.com/lusever/tbank-nt-community#readme"
 categories = ["api-bindings", "asynchronous", "finance"]
 keywords = ["trading", "nautilus", "tbank", "moex"]
