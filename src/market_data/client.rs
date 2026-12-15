@@ -495,36 +495,47 @@ impl SessionPublicationFence {
 /// The continuity cursor belongs to the stable Nautilus subscription, not to a broker route.
 /// Broker instrument UIDs can change after catalogue refresh while `BarType` retains the
 /// InstrumentId that owns the subscription.
-type SharedBarWatermarks = Arc<std::sync::Mutex<HashMap<BarType, i128>>>;
+#[derive(Default, Debug)]
+struct BarWatermark {
+    confirmed: Option<i128>,
+    // Pin the first unchecked minute across failed requests and worker replacement.
+    checking_from: Option<i128>,
+}
+
+impl BarWatermark {
+    fn confirm(&mut self, through: i128) {
+        self.confirmed = Some(self.confirmed.unwrap_or(through).max(through));
+        if self.checking_from.is_some_and(|from| from <= through) {
+            self.checking_from = None;
+        }
+    }
+
+    fn requires_recovery(&self, stamp: i128) -> bool {
+        self.checking_from.is_some()
+            || self
+                .confirmed
+                .is_some_and(|through| stamp > through.saturating_add(ONE_MINUTE_NANOS))
+    }
+}
+
+type SharedBarWatermarks = Arc<Mutex<HashMap<BarType, BarWatermark>>>;
 
 fn snapshot_bar_watermarks(watermarks: &SharedBarWatermarks) -> HashMap<BarType, i128> {
     watermarks
         .lock()
         .expect("market-data watermark lock")
-        .clone()
+        .iter()
+        .filter_map(|(ty, state)| state.confirmed.map(|ts| (*ty, ts)))
+        .collect()
 }
 
-fn record_bar_watermark(
-    watermarks: &SharedBarWatermarks,
-    bar_type: BarType,
-    ts_event: i128,
-) -> bool {
-    let mut watermarks = watermarks.lock().expect("market-data watermark lock");
-    let had_baseline = watermarks.contains_key(&bar_type);
-    if watermarks
-        .get(&bar_type)
-        .is_none_or(|latest| ts_event > *latest)
-    {
-        watermarks.insert(bar_type, ts_event);
-    }
-    !had_baseline
-}
-
-fn has_bar_watermark(watermarks: &SharedBarWatermarks, bar_type: BarType) -> bool {
+fn record_bar_watermark(watermarks: &SharedBarWatermarks, bar_type: BarType, ts_event: i128) {
     watermarks
         .lock()
         .expect("market-data watermark lock")
-        .contains_key(&bar_type)
+        .entry(bar_type)
+        .or_default()
+        .confirm(ts_event);
 }
 
 fn commit_live_bar(
@@ -2305,7 +2316,14 @@ impl TbankDataClient {
             if let Some(watermark) = cached.get(bar_type).copied() {
                 // Cache is only a fallback baseline. A live or previously recovered watermark
                 // from this client lifecycle is authoritative and must never move backwards.
-                record_bar_watermark(&self.bar_watermarks, *bar_type, watermark);
+                self.bar_watermarks
+                    .lock()
+                    .expect("market-data watermark lock")
+                    .entry(*bar_type)
+                    .or_insert_with(|| BarWatermark {
+                        confirmed: Some(watermark),
+                        ..Default::default()
+                    });
             }
         }
     }
@@ -3404,13 +3422,43 @@ fn run_market_data_stream_worker(
                     let mut stream = response.into_inner();
                     let mut subscription_ready = false;
                     let mut pre_ack_messages = VecDeque::new();
+                    let mut check_at = next_candle_check();
                     loop {
-                        match next_stream_message_with_idle_timeout(
+                        // Keep the same receive and idle deadline across candle checks. A
+                        // successful unary RPC is not evidence that the stream is alive.
+                        let idle_deadline =
+                            tokio::time::Instant::now() + config.market_data_stream_idle_timeout;
+                        let receive = next_stream_message_with_idle_timeout(
                             stream.message(),
                             config.market_data_stream_idle_timeout,
-                        )
-                        .await
-                        {
+                        );
+                        tokio::pin!(receive);
+                        let message = loop {
+                            tokio::select! {
+                                message = &mut receive => break message,
+                                () = tokio::time::sleep_until(check_at),
+                                    if subscription_ready && matches!(kind, TbankStreamKind::Bars { .. }) => {
+                                    // As on ACK, serialize publication with the stream so a
+                                    // backfill cannot overtake or duplicate an incoming bar.
+                                    let check = reconnect_catch_up_bars(
+                                        RecoveryCause::Periodic(Utc::now()), &task_key, &kind,
+                                        &mut market_data_client, &bar_watermarks,
+                                        &bar_continuity_key_overrides, timestamp_mode,
+                                        &sender, &mut continuity, instrument_count, &config,
+                                        &historical_request_limiter, &instrument_metadata,
+                                        &stream_health, true,
+                                    );
+                                    // Bound the time spent buffering live data during an outage.
+                                    // Unfinished instruments keep their old cursor and retry.
+                                    let deadline = idle_deadline.min(tokio::time::Instant::now() + Duration::from_secs(40));
+                                    if tokio::time::timeout_at(deadline, check).await.is_err() {
+                                        tracing::warn!(task_key, "periodic candle check timed out");
+                                    }
+                                    check_at = next_candle_check();
+                                }
+                            }
+                        };
+                        match message {
                             StreamMessageOutcome::Message(response) => {
                                 if !stream_health.is_current_task_key(&task_key) {
                                     // The supervisor may have completed a receive concurrently
@@ -3659,6 +3707,9 @@ fn run_market_data_stream_worker(
                                         if !has_permanent_bar_rejection {
                                             stream_health.mark_operational(&task_key);
                                         }
+                                        if !subscription_ready {
+                                            check_at = next_candle_check();
+                                        }
                                         subscription_ready = true;
                                         drain_pre_ack_messages(
                                             &mut pre_ack_messages,
@@ -3752,6 +3803,9 @@ fn run_market_data_stream_worker(
                                     }
                                     if !has_permanent_bar_rejection {
                                         stream_health.mark_operational(&task_key);
+                                    }
+                                    if !subscription_ready {
+                                        check_at = next_candle_check();
                                     }
                                     subscription_ready = true;
                                     drain_pre_ack_messages(
@@ -4377,6 +4431,14 @@ fn mark_permanent_bar_rejections(
     found
 }
 
+// Allow the broker to deliver completed live bars before checking sparse instruments.
+// Recompute from UTC after each pass instead of accumulating timer drift.
+fn next_candle_check() -> tokio::time::Instant {
+    let now = Utc::now().timestamp_millis();
+    let delay = 60_000 - (now - 5_000).rem_euclid(60_000);
+    tokio::time::Instant::now() + Duration::from_millis(delay as u64)
+}
+
 fn latest_closed_minute_bar_ts_event(now: chrono::DateTime<Utc>) -> i128 {
     let nanos =
         i128::from(now.timestamp()) * 1_000_000_000 + i128::from(now.timestamp_subsec_nanos());
@@ -4685,20 +4747,48 @@ async fn reconnect_catch_up_bars(
         return ReconnectCatchUpOutcome::default();
     };
 
-    let to_ts_event = latest_closed_minute_bar_ts_event(Utc::now());
+    let now = match cause {
+        RecoveryCause::Periodic(at) => at,
+        _ => Utc::now(),
+    };
+    let close = latest_closed_minute_bar_ts_event(now);
+    let to_ts_event = match timestamp_mode {
+        crate::config::TbankCandleTimestampMode::StartAsBarEnd => close,
+        crate::config::TbankCandleTimestampMode::StartAsBarStart => close - ONE_MINUTE_NANOS,
+    };
     let mut already_current = Vec::new();
     let mut jobs = Vec::new();
     for (instrument_uid, bar_type) in bar_types {
-        let Some(latest_seen) = continuity
+        let from_ts_event = match continuity
             .get(instrument_uid)
             .and_then(BarContinuityTracker::latest_seen)
-        else {
-            continue;
+        {
+            Some(latest) => latest.saturating_add(ONE_MINUTE_NANOS),
+            None => {
+                let from = bar_watermarks
+                    .lock()
+                    .expect("market-data watermark lock")
+                    .get(bar_type)
+                    .and_then(|state| state.checking_from)
+                    .or_else(|| matches!(cause, RecoveryCause::Periodic(_)).then_some(to_ts_event));
+                let Some(from) = from else { continue };
+                from
+            }
         };
         let continuity_key =
             bar_continuity_key_with_overrides(group, instrument_uid, bar_continuity_key_overrides);
-        let from_ts_event = latest_seen.saturating_add(ONE_MINUTE_NANOS);
         if from_ts_event <= to_ts_event {
+            if !stream_health.with_current_task_key(group, || {
+                bar_watermarks
+                    .lock()
+                    .expect("market-data watermark lock")
+                    .entry(*bar_type)
+                    .or_default()
+                    .checking_from
+                    .get_or_insert(from_ts_event);
+            }) {
+                return ReconnectCatchUpOutcome::default();
+            }
             jobs.push((
                 instrument_uid.clone(),
                 continuity_key,
@@ -4710,7 +4800,7 @@ async fn reconnect_catch_up_bars(
             already_current.push((instrument_uid.clone(), continuity_key));
         }
     }
-    jobs.sort_by(|left, right| left.0.cmp(&right.0));
+    jobs.sort_by(|left, right| left.3.cmp(&right.3).then_with(|| left.0.cmp(&right.0)));
     already_current.sort_by(|left, right| left.0.cmp(&right.0));
     if jobs.is_empty() && already_current.is_empty() {
         // A missing baseline means there is no bounded gap to recover. Keep the transport
@@ -4783,16 +4873,23 @@ async fn reconnect_catch_up_bars(
                 from_ts_event,
                 to_ts_event,
                 |bars| {
-                    publish_recovery_batch_if_current(stream_health, group, sender, bars, |bars| {
-                        let tracker = continuity.entry(instrument_uid.clone()).or_default();
-                        for bar in bars {
-                            let ts_event = i128::from(bar.ts_event.as_u64());
-                            tracker.record_backfilled_bar(ts_event);
-                            record_bar_watermark(bar_watermarks, bar_type, ts_event);
-                        }
-                        tracker.record_recovered_through(to_ts_event);
-                        record_bar_watermark(bar_watermarks, bar_type, to_ts_event);
-                    })
+                    // Assign a common publication time after the last history page arrives.
+                    let published_at = now_unix_nanos();
+                    let mut ordered = bars.to_vec();
+                    for bar in &mut ordered {
+                        bar.ts_init = published_at;
+                    }
+                    publish_recovery_batch_if_current(
+                        stream_health,
+                        group,
+                        sender,
+                        &ordered,
+                        |_| {
+                            let tracker = continuity.entry(instrument_uid.clone()).or_default();
+                            tracker.record_recovered_through(to_ts_event);
+                            record_bar_watermark(bar_watermarks, bar_type, to_ts_event);
+                        },
+                    )
                 },
             )
             .await;
@@ -4864,6 +4961,7 @@ async fn reconnect_catch_up_bars(
 
 #[derive(Debug, Clone, Copy)]
 enum RecoveryCause {
+    Periodic(chrono::DateTime<Utc>),
     Startup,
     Reconnect,
 }
@@ -4872,6 +4970,7 @@ impl RecoveryCause {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Startup => "startup",
+            Self::Periodic(_) => "periodic",
             Self::Reconnect => "reconnect",
         }
     }
@@ -4879,6 +4978,7 @@ impl RecoveryCause {
     const fn started_stage(self) -> &'static str {
         match self {
             Self::Startup => "startup_recovery_started",
+            Self::Periodic(_) => "periodic_recovery_started",
             Self::Reconnect => "reconnect_recovery_started",
         }
     }
@@ -4886,6 +4986,7 @@ impl RecoveryCause {
     const fn finished_stage(self) -> &'static str {
         match self {
             Self::Startup => "startup_recovery_finished",
+            Self::Periodic(_) => "periodic_recovery_finished",
             Self::Reconnect => "reconnect_recovery_finished",
         }
     }
@@ -5058,18 +5159,25 @@ fn filter_market_data_response_for_continuity(
         .map_or(BarContinuityDecision::Accepted, |tracker| {
             tracker.classify_live_bar(bar.ts_event)
         });
-    match decision {
-        BarContinuityDecision::Accepted => Some((
-            response,
-            Some(PendingLiveBar {
-                establishes_initial_baseline: !has_bar_watermark(bar_watermarks, bar_type),
-                instrument_uid,
-                bar_type,
-                ts_event: bar.ts_event,
-            }),
-        )),
-        BarContinuityDecision::Duplicate => None,
+    if matches!(decision, BarContinuityDecision::Duplicate) {
+        return None;
     }
+    // GetCandles alone covers the unchecked interval. Publishing a later live bar
+    // could cause Nautilus to reject older bars during recovery.
+    let states = bar_watermarks.lock().expect("market-data watermark lock");
+    let state = states.get(&bar_type);
+    if state.is_some_and(|state| state.requires_recovery(bar.ts_event)) {
+        return None;
+    }
+    Some((
+        response,
+        Some(PendingLiveBar {
+            establishes_initial_baseline: state.is_none(),
+            instrument_uid,
+            bar_type,
+            ts_event: bar.ts_event,
+        }),
+    ))
 }
 
 async fn reconnect_market_data_clients(
@@ -6661,7 +6769,8 @@ mod tests {
     #[test]
     fn stream_restart_reuses_the_latest_shared_bar_watermark() {
         let bar_type = sber_bar_type();
-        let watermarks = Arc::new(std::sync::Mutex::new(HashMap::from([(bar_type, 100_i128)])));
+        let watermarks = SharedBarWatermarks::default();
+        record_bar_watermark(&watermarks, bar_type, 100);
 
         record_bar_watermark(&watermarks, bar_type, 90);
         record_bar_watermark(&watermarks, bar_type, 120);
@@ -8143,7 +8252,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_live_bars_are_published_without_gap_recovery() {
+    fn sparse_live_bar_needs_recovery_before_commit() {
         let kind = TbankStreamKind::Bars {
             bar_types: HashMap::from([("sber-uid".to_string(), sber_bar_type())]),
         };
@@ -8203,7 +8312,7 @@ mod tests {
             first_pending.ts_event,
         );
 
-        let (_, after_gap_pending) = filter_market_data_response_for_continuity(
+        let after_gap = filter_market_data_response_for_continuity(
             after_gap,
             &kind,
             "bars:group:0:1m",
@@ -8211,19 +8320,12 @@ mod tests {
             TbankCandleTimestampMode::StartAsBarEnd,
             &watermarks,
             &continuity,
-        )
-        .expect("sparse live candle should be accepted");
-        let after_gap_pending = after_gap_pending.expect("sparse live candle should have a commit");
-        assert!(!after_gap_pending.establishes_initial_baseline);
-        commit_live_bar(
-            &watermarks,
-            &mut continuity,
-            &after_gap_pending.instrument_uid,
-            after_gap_pending.bar_type,
-            after_gap_pending.ts_event,
         );
-        let tracker = continuity.get("sber-uid").unwrap();
-        assert_eq!(tracker.latest_seen(), Some(1_180_000_000_000));
+        assert!(after_gap.is_none());
+        assert_eq!(
+            continuity["sber-uid"].latest_seen(),
+            Some(first_pending.ts_event)
+        );
     }
 
     #[test]

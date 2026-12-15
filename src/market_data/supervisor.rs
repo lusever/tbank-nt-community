@@ -545,9 +545,21 @@ impl BackfillCoordinator {
                     }
                 }
             };
-            for candle in response.candles.into_iter().filter(|candle| {
-                historic_candle_is_eligible(candle.is_complete, self.require_complete_candles)
-            }) {
+            for candle in response.candles {
+                if !historic_candle_is_eligible(candle.is_complete, self.require_complete_candles) {
+                    // A broker can include the open minute at the right boundary.
+                    // An incomplete candle inside the requested window is not an empty minute.
+                    let time = candle
+                        .time
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("incomplete candle without timestamp"))?;
+                    let start = crate::common::time::timestamp_to_unix_nanos(time)?;
+                    anyhow::ensure!(
+                        !(request_from..request_to).contains(&start),
+                        "incomplete candle in closed recovery interval"
+                    );
+                    continue;
+                }
                 let candle = crate::grpc::generated::Candle {
                     open: candle.open,
                     high: candle.high,

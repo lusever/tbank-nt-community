@@ -52,6 +52,7 @@ enum CandleReply {
     At(prost_types::Timestamp),
     Open,
     AtCap,
+    SparseStream,
     FailSecond,
 }
 
@@ -95,7 +96,17 @@ impl MockHistory {
     fn get_candles(&self, request: GetCandlesRequest) -> Result<GetCandlesResponse, tonic::Status> {
         let mut calls = self.candle_calls.lock().unwrap();
         let response = match self.candles {
-            CandleReply::Empty => vec![],
+            CandleReply::SparseStream if calls.is_empty() => {
+                vec![candle(request.from.unwrap(), false)]
+            }
+            CandleReply::SparseStream if calls.len() == 2 => {
+                calls.push(request);
+                return Err(tonic::Status::invalid_argument("stream check failed"));
+            }
+            CandleReply::SparseStream if calls.len() == 3 => {
+                vec![candle(request.from.unwrap(), true)]
+            }
+            CandleReply::SparseStream | CandleReply::Empty => vec![],
             CandleReply::At(time)
                 if timestamp_key(request.from.unwrap()) < timestamp_key(time)
                     && timestamp_key(time) < timestamp_key(request.to.unwrap()) =>
@@ -874,4 +885,195 @@ async fn data_engine_validates_catalog_options_before_rpc() {
     assert!(result().failure_reason().unwrap().contains("source schema"));
     assert_eq!(mock.share_calls.load(Ordering::Relaxed), 0);
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn periodic_stream_checks_advance_sparse_bars_and_fail_closed() {
+    let mock = Arc::new(MockHistory {
+        candles: CandleReply::SparseStream,
+        ..Default::default()
+    });
+    let mode = TbankCandleTimestampMode::StartAsBarEnd;
+    let (client, _) = connect_mock(mock.clone(), mode).await;
+    let mut rpc = client.grpc_clients_ref().unwrap().market_data.clone();
+    let uid = "sber-uid";
+    let key = "bars:group:0:1m";
+    let bar_type = BarType::new(
+        InstrumentId::from("SBER_TQBR.MOEX"),
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+        AggregationSource::External,
+    );
+    let kind = TbankStreamKind::Bars {
+        bar_types: HashMap::from([(uid.to_string(), bar_type)]),
+    };
+    let health = MarketDataStreamHealth::default();
+    health.register(key);
+    health.register_current(&bar_continuity_key(key, uid));
+    health.mark_operational(key);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sender: DataEventSender = tx.into();
+    health.bind_event_sender(sender.clone());
+    client.instrument_metadata.write().unwrap().insert(
+        uid.to_string(),
+        MarketDataInstrumentMetadata {
+            lot_size: 10,
+            price_precision: 2,
+            preserve_instrument_id: false,
+        },
+    );
+    let mut continuity = HashMap::new();
+    let mut calls = 0;
+    for (minute, live, fail) in [
+        (1, false, true),
+        (1, false, false),
+        (2, true, false),
+        (3, false, true),
+        (4, false, false),
+    ] {
+        let close = i128::from(minute) * ONE_MINUTE_NANOS;
+        if live {
+            commit_live_bar(
+                &client.bar_watermarks,
+                &mut continuity,
+                uid,
+                bar_type,
+                close,
+            );
+        }
+        if minute == 4 {
+            // The previous check failed. A new live candle must not skip minute 3,
+            // even if the stream worker is replaced before the retry.
+            // History returns only minute 3. Neither copy of live minute 4 may be replayed.
+            for seconds in [180, 180, 120] {
+                let candle = crate::grpc::generated::Candle {
+                    interval: SubscriptionInterval::OneMinute as i32,
+                    instrument_uid: uid.to_string(),
+                    time: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                    open: Some(quotation()),
+                    high: Some(quotation()),
+                    low: Some(quotation()),
+                    close: Some(quotation()),
+                    volume: 1,
+                    ..Default::default()
+                };
+                publish_ready_market_data_response(
+                    &sender,
+                    MarketDataResponse {
+                        payload: Some(market_data_response::Payload::Candle(candle)),
+                        ..Default::default()
+                    },
+                    &kind,
+                    &client.instrument_metadata,
+                    &client.bar_watermarks,
+                    mode,
+                    now_unix_nanos(),
+                    key,
+                    &health,
+                    &HashMap::new(),
+                    &mut continuity,
+                    &mut 0,
+                    0,
+                );
+            }
+            assert_eq!(
+                snapshot_bar_watermarks(&client.bar_watermarks)[&bar_type],
+                2 * ONE_MINUTE_NANOS
+            );
+            assert!(rx.try_recv().is_err());
+            continuity = continuity_from_bar_watermarks(
+                &kind,
+                &snapshot_bar_watermarks(&client.bar_watermarks),
+            );
+        }
+        if !live {
+            calls += 1;
+        }
+        let outcome = reconnect_catch_up_bars(
+            RecoveryCause::Periodic(
+                chrono::DateTime::from_timestamp(i64::from(minute) * 60 + 5, 0).unwrap(),
+            ),
+            key,
+            &kind,
+            &mut rpc,
+            &client.bar_watermarks,
+            &HashMap::new(),
+            mode,
+            &sender,
+            &mut continuity,
+            1,
+            &client.config,
+            &client.historical_request_limiter,
+            &client.instrument_metadata,
+            &health,
+            true,
+        )
+        .await;
+        assert_eq!(outcome.failed, usize::from(fail));
+        assert_eq!(mock.candle_calls.lock().unwrap().len(), calls);
+        let expected = match (minute, fail) {
+            (1, true) => None,
+            (_, true) => Some(close - ONE_MINUTE_NANOS),
+            _ => Some(close),
+        };
+        assert_eq!(
+            continuity
+                .get(uid)
+                .and_then(BarContinuityTracker::latest_seen),
+            expected
+        );
+        assert_eq!(
+            snapshot_bar_watermarks(&client.bar_watermarks)
+                .get(&bar_type)
+                .copied(),
+            expected
+        );
+        if expected.is_none() {
+            assert!(
+                client.bar_watermarks.lock().unwrap()[&bar_type]
+                    .requires_recovery(2 * ONE_MINUTE_NANOS)
+            );
+        }
+        let mut last = None;
+        let mut bars = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let DataEvent::Data(Data::Bar(bar)) = event {
+                assert!(matches!(
+                    last,
+                    Some((TbankCandleReadinessState::Recovering, None))
+                ));
+                assert_eq!(bar.volume.as_f64(), 0.0);
+                bars.push(i128::from(bar.ts_event.as_u64()));
+                continue;
+            }
+            let DataEvent::Data(Data::Custom(custom)) = event else {
+                panic!("unexpected data event")
+            };
+            if let Some(TbankMarketDataEvent::CandleReadiness {
+                state,
+                ready_through,
+                ..
+            }) = custom.data.as_any().downcast_ref::<TbankMarketDataEvent>()
+            {
+                last = Some((*state, ready_through.map(|ts| i128::from(ts.as_u64()))));
+            }
+        }
+        assert_eq!(
+            bars,
+            if minute == 4 {
+                vec![3 * ONE_MINUTE_NANOS]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(
+            last,
+            Some(if fail {
+                (TbankCandleReadinessState::Failed, None)
+            } else {
+                (TbankCandleReadinessState::Ready, Some(close))
+            })
+        );
+    }
+    let requests = mock.candle_calls.lock().unwrap();
+    assert_eq!(requests.last().unwrap().from.unwrap().seconds, 120);
 }

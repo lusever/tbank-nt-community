@@ -4,11 +4,12 @@ pub enum BarContinuityDecision {
     Duplicate,
 }
 
-/// Tracks only the latest authoritative candle timestamp.
+/// Tracks the last published or explicitly checked minute. The stream worker holds
+/// later candles behind gaps until recovery can publish them in order.
 ///
 /// T-Bank streams are sparse: the absence of a one-minute candle does not imply
-/// lost data. Missing data is therefore recovered only at lifecycle boundaries
-/// (startup and reconnect) with GetCandles, never inferred from wall-clock gaps
+/// lost data. Missing data is therefore recovered at startup, on reconnect and during
+/// scheduled checks with GetCandles, never inferred from wall-clock gaps
 /// between live candles.
 #[derive(Debug, Default, Clone)]
 pub struct BarContinuityTracker {
@@ -43,15 +44,6 @@ impl BarContinuityTracker {
 
     pub const fn latest_seen(&self) -> Option<i128> {
         self.latest_seen
-    }
-
-    pub fn record_backfilled_bar(&mut self, ts_event_nanos: i128) {
-        if self
-            .latest_seen
-            .is_none_or(|latest| ts_event_nanos > latest)
-        {
-            self.latest_seen = Some(ts_event_nanos);
-        }
     }
 
     /// Advances the authoritative recovery cursor after a successful

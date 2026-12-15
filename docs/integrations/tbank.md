@@ -13,7 +13,7 @@ This matrix describes `tbank-nt-community` `v0.6.0` with NautilusTrader
 | Instrument discovery | Supported | Supported shares and futures are loaded during `DataClient::connect`; standard instrument filters can narrow requests |
 | Live quotes and trades | Supported | T-Bank market-data streams; quote subscriptions are chunked to 300 instruments per stream and prices use canonical instrument precision |
 | Order book snapshots | Supported | `SubscribeBookDepth`; supports T-Bank depths 1, 10, 20, 30, 40, and 50 levels; defaults to 10; native venue deltas are unavailable |
-| External bars | Supported | Sparse streamed candles; pre-ACK data is buffered, an acknowledged stream opens before startup/reconnect `GetCandles` recovery, and all recovery shares one request limiter |
+| External bars | Supported | Sparse streamed candles; pre-ACK data is buffered, an acknowledged stream opens before startup, reconnect and once-per-minute `GetCandles` checks for uncovered minutes, and all recovery shares one request limiter |
 | Historical bars | Supported | One `BarType` per `RequestBars`; use `request_group` to track multiple requests |
 | Historical trades | Limited | `RequestTrades` supports instrument lists within the last hour; `limit` requires one instrument |
 | History catalog write-back | Limited | `update_catalog=true` supports verified external LAST bars through the Nautilus `DataEngine` with `streaming`. Parquet rc10 records empty coverage adjacent to an existing file. Trade history cannot certify complete coverage. |
