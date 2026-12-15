@@ -1453,6 +1453,41 @@ impl Drop for TbankFuturesMarginFlightGuard {
     }
 }
 
+// Allow time for quota admission and response headers within the default 30 s deadline.
+const EXECUTION_STREAM_PING_MS: i32 = 10_000;
+
+fn execution_stream_requests(
+    account_id: String,
+) -> (
+    OrderStateStreamRequest,
+    TradesStreamRequest,
+    PortfolioStreamRequest,
+    PositionsStreamRequest,
+) {
+    let ping_settings = Some(crate::grpc::generated::PingDelaySettings {
+        ping_delay_ms: Some(EXECUTION_STREAM_PING_MS),
+    });
+    (
+        OrderStateStreamRequest {
+            accounts: vec![account_id.clone()],
+            ping_delay_millis: Some(EXECUTION_STREAM_PING_MS),
+        },
+        TradesStreamRequest {
+            accounts: vec![account_id.clone()],
+            ping_delay_ms: Some(EXECUTION_STREAM_PING_MS),
+        },
+        PortfolioStreamRequest {
+            accounts: vec![account_id.clone()],
+            ping_settings,
+        },
+        PositionsStreamRequest {
+            accounts: vec![account_id],
+            with_initial_positions: true,
+            ping_settings,
+        },
+    )
+}
+
 impl TbankExecutionRuntime {
     fn new(
         mut config: TbankExecutionClientConfig,
@@ -4614,12 +4649,12 @@ impl TbankExecutionRuntime {
             .spawner()
             .map_err(anyhow::Error::new)?;
         let session_generation = task_owner.session_generation;
-        let account_id = self.config.resolve_account_id()?;
+        let (order_request, trades_request, portfolio_request, positions_request) =
+            execution_stream_requests(self.config.resolve_account_id()?);
         let reconnect_reconciler =
             TbankReconnectReconciler::new(self.detached_query_clone(), self.emitter.clone());
 
         let mut order_stream = clients.orders_stream.clone();
-        let order_account = account_id.clone();
         let order_reconnect_policy = self.config.reconnect_policy.clone();
         let order_context = TbankOrderStreamContext {
             emitter: self.emitter.clone(),
@@ -4643,15 +4678,11 @@ impl TbankExecutionRuntime {
         let order_last_observed_unix_nanos =
             Arc::new(AtomicU64::new(current_unix_nanos().as_u64()));
         let order_task = async move {
-            let request = OrderStateStreamRequest {
-                accounts: vec![order_account],
-                ping_delay_millis: None,
-            };
             let mut attempt = 0;
             let mut stream_generation = 0_u64;
             let mut recovery_from = None;
             loop {
-                match order_stream.order_state_stream(request.clone()).await {
+                match order_stream.order_state_stream(order_request.clone()).await {
                     Ok(response) => {
                         stream_generation = stream_generation.saturating_add(1);
                         if recovery_from.is_none() {
@@ -4747,7 +4778,6 @@ impl TbankExecutionRuntime {
         .map_err(anyhow::Error::new)?;
 
         let mut trades_stream = clients.orders_stream.clone();
-        let trades_account = account_id.clone();
         let trades_emitter = self.emitter.clone();
         let trades_instruments = self.instruments.clone();
         let trades_fill_projection = self.fill_projection.clone();
@@ -4759,14 +4789,10 @@ impl TbankExecutionRuntime {
         let trades_last_observed_unix_nanos =
             Arc::new(AtomicU64::new(current_unix_nanos().as_u64()));
         let trades_task = async move {
-            let request = TradesStreamRequest {
-                accounts: vec![trades_account],
-                ping_delay_ms: None,
-            };
             let mut attempt = 0;
             let mut recovery_from = None;
             loop {
-                match trades_stream.trades_stream(request.clone()).await {
+                match trades_stream.trades_stream(trades_request.clone()).await {
                     Ok(response) => {
                         if recovery_from.is_none() {
                             attempt = 0;
@@ -4858,7 +4884,6 @@ impl TbankExecutionRuntime {
         .map_err(anyhow::Error::new)?;
 
         let mut portfolio_stream = clients.operations_stream.clone();
-        let portfolio_account = account_id.clone();
         let portfolio_emitter = self.emitter.clone();
         let portfolio_position_projection = self.position_projection.clone();
         let portfolio_instruments = self.instruments.clone();
@@ -4866,13 +4891,12 @@ impl TbankExecutionRuntime {
         let portfolio_query_client = self.detached_query_clone();
         let portfolio_reconnect_policy = self.config.reconnect_policy.clone();
         let portfolio_task = async move {
-            let request = PortfolioStreamRequest {
-                accounts: vec![portfolio_account],
-                ping_settings: None,
-            };
             let mut attempt = 0;
             loop {
-                match portfolio_stream.portfolio_stream(request.clone()).await {
+                match portfolio_stream
+                    .portfolio_stream(portfolio_request.clone())
+                    .await
+                {
                     Ok(response) => {
                         attempt = 0;
                         let stream = response.into_inner();
@@ -4916,7 +4940,6 @@ impl TbankExecutionRuntime {
         .map_err(anyhow::Error::new)?;
 
         let mut positions_stream = clients.operations_stream.clone();
-        let positions_account = account_id;
         let positions_emitter = self.emitter.clone();
         let positions_projection = self.position_projection.clone();
         let positions_instruments = self.instruments.clone();
@@ -4924,14 +4947,12 @@ impl TbankExecutionRuntime {
         let positions_query_client = self.detached_query_clone();
         let positions_reconnect_policy = self.config.reconnect_policy.clone();
         let positions_task = async move {
-            let request = PositionsStreamRequest {
-                accounts: vec![positions_account],
-                with_initial_positions: true,
-                ping_settings: None,
-            };
             let mut attempt = 0;
             loop {
-                match positions_stream.positions_stream(request.clone()).await {
+                match positions_stream
+                    .positions_stream(positions_request.clone())
+                    .await
+                {
                     Ok(response) => {
                         attempt = 0;
                         let stream = response.into_inner();

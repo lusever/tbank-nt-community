@@ -194,7 +194,7 @@ impl Service<http::Request<Body>> for TbankLimitedChannel {
                 .get("grpc-timeout")
                 .and_then(|h| h.to_str().ok())
                 .and_then(parse_timeout)
-                .unwrap_or(Duration::from_secs(30));
+                .unwrap_or(crate::common::consts::DEFAULT_REQUEST_TIMEOUT);
             let deadline = tokio::time::Instant::now() + timeout;
             let client_order_id = request
                 .extensions()

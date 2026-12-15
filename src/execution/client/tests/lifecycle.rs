@@ -2668,6 +2668,7 @@ struct MockPostOrderGate {
 
 #[derive(Clone)]
 struct ReconnectingOrdersStreamService {
+    trades_requests: Option<tokio::sync::mpsc::UnboundedSender<TradesStreamRequest>>,
     order_stream_calls: Arc<AtomicU64>,
     initial_state: Option<order_state_stream_response::OrderState>,
     reopened_state: order_state_stream_response::OrderState,
@@ -2969,8 +2970,11 @@ impl OrdersStreamService for ReconnectingOrdersStreamService {
 
     async fn trades_stream(
         &self,
-        _request: Request<TradesStreamRequest>,
+        request: Request<TradesStreamRequest>,
     ) -> std::result::Result<Response<Self::TradesStreamStream>, Status> {
+        if let Some(tx) = &self.trades_requests {
+            let _ = tx.send(request.into_inner());
+        }
         Ok(Response::new(Box::pin(stream::pending())))
     }
 
@@ -3509,4 +3513,20 @@ fn metadata_lookup_preserves_transient_fallback_error() {
             ..
         }
     ));
+}
+
+#[test]
+fn execution_streams_request_pings_within_one_third_of_default_open_timeout() {
+    let (orders, trades, portfolio, positions) =
+        super::execution_stream_requests(String::from("test"));
+    let expected = Some(10_000);
+    assert_eq!(orders.ping_delay_millis, expected);
+    assert_eq!(trades.ping_delay_ms, expected);
+    assert_eq!(portfolio.ping_settings.unwrap().ping_delay_ms, expected);
+    assert_eq!(positions.ping_settings.unwrap().ping_delay_ms, expected);
+    assert!(positions.with_initial_positions);
+    assert!(
+        3 * super::EXECUTION_STREAM_PING_MS as u128
+            <= crate::common::consts::DEFAULT_REQUEST_TIMEOUT.as_millis()
+    );
 }

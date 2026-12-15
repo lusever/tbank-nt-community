@@ -657,7 +657,9 @@ async fn order_stream_reconnect_reconciles_before_consuming_reopened_events() {
     });
 
     let order_stream_calls = Arc::new(AtomicU64::new(0));
+    let (trades_tx, mut trades_rx) = tokio::sync::mpsc::unbounded_channel();
     let streams = ReconnectingOrdersStreamService {
+        trades_requests: Some(trades_tx),
         order_stream_calls: Arc::clone(&order_stream_calls),
         initial_state: None,
         reopened_state: order_state_stream_response::OrderState {
@@ -766,6 +768,9 @@ async fn order_stream_reconnect_reconciles_before_consuming_reopened_events() {
     assert_eq!(reports[1].order_status, OrderStatus::Filled);
     assert!(get_orders_calls.load(Ordering::SeqCst) >= 1);
     assert!(order_stream_calls.load(Ordering::SeqCst) >= 2);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(2), trades_rx.recv())
+        .await.expect("TradesStream request timed out").unwrap();
+    assert_eq!(request.ping_delay_ms, Some(10_000));
     nautilus_common::clients::ExecutionClient::disconnect(&mut client)
         .await
         .unwrap();
@@ -806,6 +811,7 @@ async fn malformed_order_stream_event_is_rejected_without_reconnect() {
         ..order_state_stream_response::OrderState::default()
     };
     let streams = ReconnectingOrdersStreamService {
+        trades_requests: None,
         order_stream_calls: Arc::clone(&order_stream_calls),
         initial_state: Some(unresolved_state.clone()),
         reopened_state: unresolved_state,

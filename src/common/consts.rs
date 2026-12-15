@@ -46,7 +46,7 @@ pub const TQBR_CLASS_CODE: &str = "TQBR";
 pub const SPBFUT_CLASS_CODE: &str = "SPBFUT";
 /// ISO currency code used by the supported instrument universe.
 pub const RUB_CURRENCY: &str = "RUB";
-/// Default timeout applied to unary gRPC requests.
+/// Default gRPC deadline for unary requests and stream opening, including quota admission.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Number of nanoseconds in one whole unit.
 pub const NANOS_PER_UNIT: i64 = 1_000_000_000;
