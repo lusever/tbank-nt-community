@@ -388,6 +388,17 @@ impl DataClient for TbankDataClient {
         let bar_type = request.single_bar_type()?;
         let instrument_id = bar_type.instrument_id();
         let interval = crate::historical::TbankBarInterval::try_from_bar_type(bar_type)?;
+        let id = instrument_id.to_string();
+        let cets = id.ends_with("_CETS.MOEX").then(|| {
+            let uid = self.config.instrument_stream_ids.get(&id).cloned();
+            let metadata = self
+                .instrument_metadata
+                .read()
+                .expect("market-data metadata lock")
+                .get(&id)
+                .copied();
+            crate::historical::ResolvedTbankInstrument::cets_bars(instrument_id, uid, metadata)
+        });
         let resolved_client_id = request.client_id.unwrap_or_else(|| self.client_id());
         let request_id = request.request_id;
         let start = request.start;
@@ -418,7 +429,10 @@ impl DataClient for TbankDataClient {
                         request_timeout,
                         indicative_instruments,
                     );
-                    let resolved = historical.resolve_instrument(instrument_id).await?;
+                    let resolved = match cets {
+                        Some(resolved) => resolved?,
+                        None => historical.resolve_instrument(instrument_id).await?,
+                    };
                     historical
                         .request_bars(
                             &resolved,

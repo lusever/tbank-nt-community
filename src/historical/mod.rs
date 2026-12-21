@@ -189,6 +189,37 @@ pub(crate) struct ResolvedTbankInstrument {
 }
 
 impl ResolvedTbankInstrument {
+    /// CETS is configured for market data only. Reuse the provider-validated
+    /// stream identity and precision for historical bars of the same series.
+    pub(crate) fn cets_bars(
+        id: InstrumentId,
+        uid: Option<String>,
+        metadata: Option<crate::market_data::MarketDataInstrumentMetadata>,
+    ) -> anyhow::Result<Self> {
+        let parts = TbankInstrumentIdParts::from_str(&id.to_string())?;
+        let instrument_uid = uid
+            .filter(|v| !v.is_empty())
+            .context("missing CETS stream UID")?;
+        let meta = metadata.context("missing CETS provider metadata")?;
+        ensure!(
+            parts.venue == "MOEX"
+                && parts.class_code == "CETS"
+                && meta.lot_size > 0
+                && !meta.preserve_instrument_id,
+            "invalid CETS bar metadata for {id}"
+        );
+        Ok(Self {
+            instrument_uid,
+            figi: String::new(),
+            ticker: parts.ticker,
+            class_code: parts.class_code,
+            lot_size: meta.lot_size,
+            price_precision: meta.price_precision,
+            quantity_precision: DEFAULT_QUANTITY_PRECISION,
+            preserve_requested_instrument_id: false,
+        })
+    }
+
     fn stream_id(&self) -> String {
         if self.instrument_uid.is_empty() {
             format!("{}_{}", self.ticker, self.class_code)
@@ -771,6 +802,36 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn cets_bar_history_uses_configured_stream_terms() {
+        for (symbol, lot_size, price_precision) in [
+            ("CNYRUB_TOM_CETS.MOEX", 1000, 4),
+            ("GLDRUB_TOM_CETS.MOEX", 1, 1),
+        ] {
+            let id = symbol.parse().unwrap();
+            let terms = crate::market_data::MarketDataInstrumentMetadata {
+                lot_size,
+                price_precision,
+                preserve_instrument_id: false,
+            };
+            let uid = Some("configured".to_string());
+            let r = ResolvedTbankInstrument::cets_bars(id, uid.clone(), Some(terms)).unwrap();
+            assert_eq!(r.instrument_uid, "configured");
+            assert_eq!(format!("{}_{}.MOEX", r.ticker, r.class_code), symbol);
+            assert_eq!((r.lot_size, r.price_precision), (lot_size, price_precision));
+            assert!(ResolvedTbankInstrument::cets_bars(id, None, Some(terms)).is_err());
+            assert!(ResolvedTbankInstrument::cets_bars(id, uid.clone(), None).is_err());
+            assert!(
+                ResolvedTbankInstrument::cets_bars(
+                    "SBER_TQBR.MOEX".parse().unwrap(),
+                    uid,
+                    Some(terms)
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn chunks_minute_candles_by_day() {

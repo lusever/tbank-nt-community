@@ -1092,6 +1092,62 @@ fn catalogue_from_instruments(
     })
 }
 
+async fn catalogue_from_initialized_instruments(
+    instruments: &[InstrumentAny],
+    config: &TbankDataClientConfig,
+    credentials: Arc<SecretString>,
+    session: Option<&crate::grpc::TbankSession>,
+) -> Result<ResolvedInstrumentCatalogue> {
+    let mut catalogue = catalogue_from_instruments(instruments, &config.instrument_stream_ids)?;
+    let configured_cets_stream_ids = config
+        .instrument_stream_ids
+        .iter()
+        .filter(|(id, _)| id.ends_with("_CETS.MOEX"))
+        .map(|(id, uid)| (id.clone(), uid.clone()))
+        .collect::<HashMap<_, _>>();
+    if configured_cets_stream_ids.is_empty() {
+        return Ok(catalogue);
+    }
+
+    // CETS has no Nautilus instrument definition, so resolve only its provider context while
+    // keeping the caller-supplied instrument catalogue intact.
+    let mut provider_config = config.clone();
+    provider_config.instrument_stream_ids = configured_cets_stream_ids.clone();
+    let mut provider = TbankInstrumentProvider::new_with_credentials(provider_config, credentials);
+    if let Some(session) = session {
+        provider = provider.with_session(session.clone())?;
+    }
+    provider
+        .load_configured_cets_metadata_current()
+        .await
+        .map_err(|error| TbankAdapterError::ConfigError(error.to_string()))?;
+    extend_catalogue_with_provider_metadata(
+        &mut catalogue,
+        &configured_cets_stream_ids,
+        &config.indicative_instruments,
+        provider.market_data_metadata(),
+    )?;
+    Ok(catalogue)
+}
+
+fn extend_catalogue_with_provider_metadata<'a>(
+    catalogue: &mut ResolvedInstrumentCatalogue,
+    configured_stream_ids: &HashMap<String, String>,
+    indicative_instruments: &HashMap<String, TbankIndicativeInstrumentConfig>,
+    provider_metadata: impl IntoIterator<
+        Item = &'a crate::instruments::TbankMarketDataInstrumentMetadata,
+    >,
+) -> Result<()> {
+    let (stream_ids, metadata) = resolve_instrument_metadata(
+        configured_stream_ids,
+        indicative_instruments,
+        provider_metadata,
+    )?;
+    catalogue.stream_ids.extend(stream_ids);
+    catalogue.metadata.extend(metadata);
+    Ok(())
+}
+
 async fn load_resolved_instrument_catalogue(
     config: &TbankDataClientConfig,
     configured_stream_ids: &HashMap<String, String>,
@@ -1586,7 +1642,13 @@ impl TbankDataClient {
             .await
             .map_err(|error| TbankAdapterError::ConfigError(error.to_string()))?;
         let catalogue = if let Some(instruments) = &self.initialized_instruments {
-            catalogue_from_instruments(instruments, &self.config.instrument_stream_ids)?
+            catalogue_from_initialized_instruments(
+                instruments,
+                &self.config,
+                Arc::clone(&credentials),
+                self.session.as_ref(),
+            )
+            .await?
         } else {
             load_resolved_instrument_catalogue(
                 &self.config,
@@ -5874,6 +5936,37 @@ mod tests {
         assert_eq!(catalogue.definitions.len(), 1);
         assert_eq!(catalogue.stream_ids[&metadata.instrument_id], "sber-uid");
         assert_eq!(catalogue.metadata["sber-uid"].lot_size, 10);
+    }
+
+    #[test]
+    fn initialized_catalogue_includes_configured_cets_provider_metadata() {
+        let configured = HashMap::from([(
+            "CNYRUB_TOM_CETS.MOEX".to_string(),
+            "cets-pair-uid".to_string(),
+        )]);
+        let cets = crate::instruments::TbankMarketDataInstrumentMetadata {
+            instrument_id: "CNYRUB_TOM_CETS.MOEX".to_string(),
+            instrument_uid: "cets-pair-uid".to_string(),
+            lot_size: 1000,
+            price_precision: 4,
+        };
+        let mut catalogue = catalogue_from_instruments(&[], &configured).unwrap();
+
+        extend_catalogue_with_provider_metadata(
+            &mut catalogue,
+            &configured,
+            &HashMap::new(),
+            [&cets],
+        )
+        .unwrap();
+
+        assert_eq!(catalogue.definitions.len(), 0);
+        assert_eq!(
+            catalogue.stream_ids["CNYRUB_TOM_CETS.MOEX"],
+            "cets-pair-uid"
+        );
+        assert_eq!(catalogue.metadata["CNYRUB_TOM_CETS.MOEX"].lot_size, 1000);
+        assert_eq!(catalogue.metadata["cets-pair-uid"].price_precision, 4);
     }
 
     include!("client/tests/dual_books.rs");

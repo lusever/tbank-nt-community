@@ -233,6 +233,35 @@ impl TbankInstrumentProvider {
         Ok(metadata)
     }
 
+    // CETS pairs are market-data context only. Do not register an execution route.
+    fn currency_stream(
+        id: &str,
+        uid: &str,
+        pair: &crate::grpc::generated::Currency,
+    ) -> anyhow::Result<TbankMarketDataInstrumentMetadata> {
+        anyhow::ensure!(
+            !uid.is_empty()
+                && pair.uid == uid
+                && pair.class_code == "CETS"
+                && id == format!("{}_CETS.MOEX", pair.ticker)
+                && pair.currency.eq_ignore_ascii_case("rub")
+                && pair.lot > 0,
+            "CETS identity or lot mismatch for {id}"
+        );
+        let tick = pair
+            .min_price_increment
+            .as_ref()
+            .map(crate::common::decimal::quotation_to_decimal)
+            .filter(|v| *v > rust_decimal::Decimal::ZERO)
+            .ok_or_else(|| anyhow::anyhow!("missing CETS tick for {id}"))?;
+        Ok(TbankMarketDataInstrumentMetadata {
+            instrument_id: id.into(),
+            instrument_uid: uid.into(),
+            lot_size: u32::try_from(pair.lot)?,
+            price_precision: u8::try_from(tick.normalize().scale())?,
+        })
+    }
+
     fn add_indicative(
         &mut self,
         instrument_id: &str,
@@ -396,6 +425,32 @@ impl TbankInstrumentProvider {
             .collect()
     }
 
+    fn matches_currency_filters(
+        instrument_id: &str,
+        pair: Option<&crate::grpc::generated::Currency>,
+        filters: Option<&HashMap<String, String>>,
+    ) -> bool {
+        let Some(filters) = filters else {
+            return true;
+        };
+        let venue = instrument_id
+            .rsplit_once('.')
+            .map_or(instrument_id, |(_, venue)| venue);
+        filters.iter().all(|(key, value)| match key.as_str() {
+            // The configured ID identifies the candidate before its broker metadata is fetched.
+            "class_code" => {
+                pair.is_none_or(|currency| currency.class_code.eq_ignore_ascii_case(value))
+                    && "CETS".eq_ignore_ascii_case(value)
+            }
+            // Keep the candidate until the currency metadata is available, then apply the same
+            // case-insensitive comparison used for shares and futures.
+            "currency" => pair.is_none_or(|currency| currency.currency.eq_ignore_ascii_case(value)),
+            "venue" => venue.eq_ignore_ascii_case(value),
+            "instrument_type" => value.eq_ignore_ascii_case("currency"),
+            _ => false,
+        })
+    }
+
     fn configured_futures_for_catalogue(
         configured_stream_ids: &HashMap<String, String>,
     ) -> HashSet<String> {
@@ -467,6 +522,9 @@ impl TbankInstrumentProvider {
         // usable if any later RPC, conversion, or instrument insertion fails.
         let mut staged =
             Self::new_with_credential_source(self.config.clone(), self.credential_source.clone());
+        staged.market_data_metadata.extend(
+            Self::load_configured_cets_metadata(&self.config, &mut clients, filters).await?,
+        );
         {
             let response = clients
                 .instruments
@@ -586,6 +644,55 @@ impl TbankInstrumentProvider {
         staged.store.set_initialized();
         self.commit_catalog(staged);
         Ok(())
+    }
+
+    /// Resolves only configured CETS market-data metadata without loading a broker catalogue.
+    pub(crate) async fn load_configured_cets_metadata_current(&mut self) -> anyhow::Result<()> {
+        if !self
+            .config
+            .instrument_stream_ids
+            .keys()
+            .any(|id| id.ends_with("_CETS.MOEX"))
+        {
+            return Ok(());
+        }
+        let mut clients = self.clients().await?;
+        let metadata =
+            Self::load_configured_cets_metadata(&self.config, &mut clients, None).await?;
+        self.market_data_metadata.extend(metadata);
+        Ok(())
+    }
+
+    async fn load_configured_cets_metadata(
+        config: &TbankDataClientConfig,
+        clients: &mut TbankGrpcClients<TbankAuthInterceptor>,
+        filters: Option<&HashMap<String, String>>,
+    ) -> anyhow::Result<HashMap<String, TbankMarketDataInstrumentMetadata>> {
+        let mut metadata = HashMap::new();
+        for (id, uid) in &config.instrument_stream_ids {
+            if !id.ends_with("_CETS.MOEX") || !Self::matches_currency_filters(id, None, filters) {
+                continue;
+            }
+            let pair = clients
+                .instruments
+                .currency_by(with_timeout(
+                    InstrumentRequest {
+                        id_type: InstrumentIdType::Uid as i32,
+                        id: uid.clone(),
+                        class_code: None,
+                    },
+                    config.request_timeout,
+                ))
+                .await?
+                .into_inner()
+                .instrument
+                .ok_or_else(|| anyhow::anyhow!("no currency metadata for {id}"))?;
+            if !Self::matches_currency_filters(id, Some(&pair), filters) {
+                continue;
+            }
+            metadata.insert(id.clone(), Self::currency_stream(id, uid, &pair)?);
+        }
+        Ok(metadata)
     }
 }
 
@@ -1072,5 +1179,72 @@ mod tests {
             TbankInstrumentProvider::configured_futures_for_catalogue(&configured),
             HashSet::from([String::from("Si-9.26_SPBFUT.MOEX")])
         );
+    }
+}
+
+#[test]
+fn cets_context_validates_identity_lot_and_tick() {
+    let mut pair = crate::grpc::generated::Currency {
+        ticker: "CNYRUB_TOM".into(),
+        class_code: "CETS".into(),
+        uid: "pair".into(),
+        currency: "rub".into(),
+        lot: 1000,
+        min_price_increment: Some(crate::grpc::generated::Quotation {
+            units: 0,
+            nano: 100000,
+        }),
+        ..Default::default()
+    };
+    let resolve = |p: &crate::grpc::generated::Currency| {
+        TbankInstrumentProvider::currency_stream("CNYRUB_TOM_CETS.MOEX", "pair", p)
+    };
+    let meta = resolve(&pair).unwrap();
+    assert_eq!((meta.lot_size, meta.price_precision), (1000, 4));
+    pair.uid.clear();
+    assert!(resolve(&pair).is_err());
+    pair.uid = "pair".into();
+    pair.min_price_increment = None;
+    assert!(resolve(&pair).is_err());
+}
+
+#[test]
+fn cets_context_filters_are_case_insensitive_and_check_settlement_currency() {
+    let instrument_id = "CNYRUB_TOM_CETS.MOEX";
+    let pair = crate::grpc::generated::Currency {
+        class_code: "CETS".into(),
+        currency: "RUB".into(),
+        ..Default::default()
+    };
+    let compatible = HashMap::from([
+        ("class_code".into(), "cets".into()),
+        ("currency".into(), "rub".into()),
+        ("venue".into(), "moex".into()),
+        ("instrument_type".into(), "CURRENCY".into()),
+    ]);
+
+    assert!(TbankInstrumentProvider::matches_currency_filters(
+        instrument_id,
+        None,
+        Some(&compatible)
+    ));
+    assert!(TbankInstrumentProvider::matches_currency_filters(
+        instrument_id,
+        Some(&pair),
+        Some(&compatible)
+    ));
+
+    for (key, value) in [
+        ("class_code", "share"),
+        ("currency", "USD"),
+        ("venue", "SPBE"),
+        ("instrument_type", "share"),
+    ] {
+        let filters = HashMap::from([(key.into(), value.into())]);
+        assert!(!TbankInstrumentProvider::matches_currency_filters(
+            instrument_id,
+            Some(&pair),
+            Some(&filters)
+        ));
     }
 }
