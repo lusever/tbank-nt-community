@@ -1,7 +1,7 @@
 # Explicit execution methods and independent book sources
 
 The contracts are pinned to Invest API Release_1.55 (`93200781bdc857273feaae95d7be78043bee712d`)
-and NautilusTrader rc10 (`09d9233f940a52eeba235063367dc3338cd15313`).
+and NautilusTrader rc11 (`94490f6e9c61db83253c19a082f45c4ab1079772`).
 The typed submit and book APIs below use these contracts and the standard execution engine.
 
 ## Submitting a command
@@ -124,7 +124,7 @@ Every writer and fresh reader process must call `register_tbank_custom_data()`. 
 codecs are registered process-locally. Preserve the full DataType produced by
 `TbankBookSubscription::data_type()` when wrapping or persisting a snapshot.
 
-On rc10, pass the mixed batch to the catalog. Keep each snapshot's full DataType and
+On rc11, pass the mixed batch to the catalog. Keep each snapshot's full DataType and
 `instrument--source--depth` identifier so sources with overlapping timestamps write separate files.
 
 ```rust,ignore

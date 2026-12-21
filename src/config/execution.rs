@@ -44,7 +44,7 @@ pub struct TbankExecutionClientConfig {
     /// Timeout for broker requests.
     pub request_timeout: Duration,
     #[builder(default = Duration::from_secs(30))]
-    /// Timeout for initial account registration with Nautilus.
+    /// Timeout for Nautilus to apply the current connection’s startup account snapshot.
     pub account_registration_timeout: Duration,
     #[builder(default = 2_000)]
     /// Mirrors `LiveExecutionEngineConfig::inflight_check_interval_ms`.

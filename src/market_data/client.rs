@@ -81,7 +81,7 @@ use nautilus_live::task::{
 };
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, DEPTH10_LEN, Data, OrderBookDepth, QuoteTick, TradeTick},
-    enums::{AggregationSource, AggressorSide, BarAggregation, BookType, OrderSide},
+    enums::{AggressorSide, BarAggregation, BookType, OrderSide},
     identifiers::{ClientId, InstrumentId, TradeId, Venue},
     instruments::InstrumentAny,
     types::{Price, Quantity},
@@ -902,22 +902,6 @@ fn merge_resolved_instrument_stream_ids(
         .write()
         .expect("market-data stream IDs lock")
         .extend(refreshed_stream_ids);
-}
-
-#[cfg(test)]
-fn bar_watermarks_for_subscriptions(
-    subscriptions: &[(String, BarType)],
-    cached: &HashMap<BarType, i128>,
-) -> HashMap<BarType, i128> {
-    subscriptions
-        .iter()
-        .filter_map(|(_, bar_type)| {
-            cached
-                .get(bar_type)
-                .copied()
-                .map(|watermark| (*bar_type, watermark))
-        })
-        .collect()
 }
 
 fn bar_watermarks_for_streams(
@@ -2357,35 +2341,20 @@ impl TbankDataClient {
         }
     }
 
-    fn cached_bar_watermarks(&self) -> HashMap<BarType, i128> {
-        let Some(cache) = &self.cache else {
-            return HashMap::new();
-        };
-        let cache = cache.borrow();
-        cache
-            .bar_types(None, None, AggregationSource::External)
-            .into_iter()
-            .filter_map(|bar_type| {
-                let latest = cache.bars(bar_type)?.last().copied()?;
-                Some((*bar_type, i128::from(latest.ts_event.as_u64())))
-            })
-            .collect()
-    }
-
     fn seed_bar_watermarks_from_cache(&self, subscriptions: &[(String, BarType)]) {
-        let cached = self.cached_bar_watermarks();
+        let Some(cache) = &self.cache else { return };
+        let cache = cache.borrow();
+        let mut watermarks = self
+            .bar_watermarks
+            .lock()
+            .expect("market-data watermark lock");
         for (_, bar_type) in subscriptions {
-            if let Some(watermark) = cached.get(bar_type).copied() {
-                // Cache is only a fallback baseline. A live or previously recovered watermark
-                // from this client lifecycle is authoritative and must never move backwards.
-                self.bar_watermarks
-                    .lock()
-                    .expect("market-data watermark lock")
-                    .entry(*bar_type)
-                    .or_insert_with(|| BarWatermark {
-                        confirmed: Some(watermark),
-                        ..Default::default()
-                    });
+            // Cache::bar borrows the newest bar. Never replace a live or recovered cursor.
+            if let Some(latest) = cache.bar(bar_type) {
+                watermarks.entry(*bar_type).or_insert_with(|| BarWatermark {
+                    confirmed: Some(i128::from(latest.ts_event.as_u64())),
+                    ..Default::default()
+                });
             }
         }
     }
@@ -6872,18 +6841,44 @@ mod tests {
     }
 
     #[test]
-    fn cached_bar_watermarks_remain_distinct_per_bar_interval() {
+    fn warmup_seeds_only_subscribed_bars_from_newest_cache_entry() {
         let minute = sber_bar_type();
         let hour = sber_hour_bar_type();
-        let cached = HashMap::from([(minute, 60), (hour, 3_600)]);
-
+        let mut cache = nautilus_common::cache::Cache::default();
+        let price = Price::from("251.00");
+        for (kind, seconds) in [(minute, 60_u64), (minute, 180), (minute, 120), (hour, 3600)] {
+            let ts = UnixNanos::from(seconds * 1_000_000_000);
+            cache
+                .add_bar_historical(
+                    Bar::new_checked(kind, price, price, price, price, Quantity::from(1), ts, ts)
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let client = TbankDataClient::new(TbankDataClientConfig::default()).with_cache(
+            CacheView::new(std::rc::Rc::new(std::cell::RefCell::new(cache))),
+        );
+        let subscription = ("sber-uid".to_string(), minute);
+        client.seed_bar_watermarks_from_cache(std::slice::from_ref(&subscription));
+        let seeded = snapshot_bar_watermarks(&client.bar_watermarks);
+        assert_eq!(seeded, HashMap::from([(minute, 180_000_000_000)]));
+        let kind = TbankStreamKind::Bars {
+            bar_types: HashMap::from([subscription.clone()]),
+        };
+        let trackers = continuity_from_bar_watermarks(&kind, &seeded);
         assert_eq!(
-            bar_watermarks_for_subscriptions(&[("sber-uid".to_string(), minute)], &cached),
-            HashMap::from([(minute, 60)])
+            trackers["sber-uid"].classify_live_bar(180_000_000_000),
+            BarContinuityDecision::Duplicate
         );
         assert_eq!(
-            bar_watermarks_for_subscriptions(&[("sber-uid".to_string(), hour)], &cached),
-            HashMap::from([(hour, 3_600)])
+            trackers["sber-uid"].classify_live_bar(240_000_000_000),
+            BarContinuityDecision::Accepted
+        );
+        record_bar_watermark(&client.bar_watermarks, minute, 240_000_000_000);
+        client.seed_bar_watermarks_from_cache(&[subscription, ("sber-uid".into(), hour)]);
+        assert_eq!(
+            snapshot_bar_watermarks(&client.bar_watermarks),
+            HashMap::from([(minute, 240_000_000_000), (hour, 3_600_000_000_000)])
         );
     }
 
@@ -7364,7 +7359,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_ack_quote_buffer_drains_after_readiness_with_canonical_precision() {
+    fn pre_ack_quote_after_reconnect_uses_refreshed_precision() {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sender = sender.into();
         let kind = TbankStreamKind::Quotes {
@@ -7391,13 +7386,35 @@ mod tests {
         let mut buffered = VecDeque::from([(response, UnixNanos::from(1_000_000_000_000_u64), 0)]);
         let metadata = Arc::new(RwLock::new(HashMap::from([(
             "sber-uid".to_string(),
-            sber_market_data_metadata(),
+            MarketDataInstrumentMetadata {
+                price_precision: 0,
+                ..sber_market_data_metadata()
+            },
         )])));
         let watermarks = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let stream_health = MarketDataStreamHealth::default();
         stream_health.register("quotes:group:0:depth1");
         let mut attempt = 2;
 
+        let lifecycle = SessionPublicationFence::default();
+        assert!(
+            commit_refreshed_instrument_catalogue(
+                &lifecycle,
+                lifecycle.advance(),
+                &sender,
+                test_resolved_catalogue(
+                    HashMap::new(),
+                    HashMap::from([("sber-uid".into(), sber_market_data_metadata())])
+                ),
+                &SharedInstrumentStreamIds::default(),
+                &metadata,
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(DataEvent::Data(Data::Instrument(_)))
+        ));
         drain_pre_ack_messages(
             &mut buffered,
             &sender,
@@ -7419,6 +7436,7 @@ mod tests {
         };
         assert_eq!(quote.bid_price.precision, 2);
         assert_eq!(quote.ask_price.precision, 2);
+        assert_eq!(quote.ask_price, Price::from("251.01"));
     }
 
     #[test]

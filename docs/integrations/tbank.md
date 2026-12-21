@@ -1,7 +1,7 @@
 # T-Bank adapter capability matrix
 
-This matrix describes `tbank-nt-community` `v0.6.0` with NautilusTrader
-`v2.0.0rc10`.
+This matrix describes the development version of `tbank-nt-community` with NautilusTrader
+`v2.0.0rc11`.
 
 ## Instruments and data
 
@@ -16,7 +16,7 @@ This matrix describes `tbank-nt-community` `v0.6.0` with NautilusTrader
 | External bars | Supported | Sparse streamed candles; pre-ACK data is buffered, an acknowledged stream opens before startup, reconnect and once-per-minute `GetCandles` checks for uncovered minutes, and all recovery shares one request limiter |
 | Historical bars | Supported | One `BarType` per `RequestBars`; use `request_group` to track multiple requests |
 | Historical trades | Limited | `RequestTrades` supports instrument lists within the last hour; `limit` requires one instrument |
-| History catalog write-back | Limited | `update_catalog=true` supports verified external LAST bars through the Nautilus `DataEngine` with `streaming`. Parquet rc10 records empty coverage adjacent to an existing file. Trade history cannot certify complete coverage. |
+| History catalog write-back | Limited | `update_catalog=true` supports verified external LAST bars through the Nautilus `DataEngine` with `streaming`. Parquet rc11 records empty coverage adjacent to an existing file. Trade history cannot certify complete coverage. |
 | Archive/catalog downloader | Not provided | Archive ingestion and catalog policy belong in consumers |
 | OTC, dealer, ETF, bonds, currencies | Not supported | These instrument families remain outside the adapter scope |
 
@@ -57,6 +57,23 @@ rejected locally. Live order submission requires both `enable_trading = true` an
 | `CancelOrder` | Supported | Resolves the canonical broker route before cancellation |
 | `CancelAllOrders` / `BatchCancelOrders` | Supported | `CancelAllOrders` is scoped to its instrument and optional side across regular and stop orders |
 | Order/fill/position reports | Supported | Query-backed reports and reconnect reconciliation |
+
+### Reconciliation and startup
+
+The execution client waits for the startup portfolio event ID in the Nautilus account history.
+A cached account from an earlier connection cannot satisfy this check. A newer stream event may
+already follow the startup snapshot when the client checks the cache.
+
+Targeted order status and bulk position coverage follow the execution families above, even on a
+cold start. An absent instrument outside those families cannot establish a flat position.
+A partial position snapshot preserves missing positions. The current-day UTC limit on terminal
+order history is separate from the current position snapshot.
+
+LiveNode can collect single and bulk order, fill and position reports through `ExecutionReportTask`.
+The node thread finalizes position snapshots and fill commission provenance. A report from an
+expired session cannot finalize after reconnect. Debug logs include the report kind, worker
+elapsed time in milliseconds and collection success. Runner callback and drain metrics belong
+to the host node.
 
 Account-wide fill snapshots use `OperationsByCursor` for operation trade data and the broker order index for
 `venue_order_id`. If an operation trade is missing from that index, the adapter looks up its

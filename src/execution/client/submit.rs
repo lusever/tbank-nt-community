@@ -1063,9 +1063,8 @@ pub(super) fn order_initialized_instrument_id(
 ) -> nautilus_model::identifiers::InstrumentId {
     let initialized_instrument_id = cmd.order_init.instrument_id;
     if cmd.instrument_id != initialized_instrument_id {
-        let command_is_supported = is_supported_tbank_submit_instrument(&cmd.instrument_id);
-        let initialized_is_supported =
-            is_supported_tbank_submit_instrument(&initialized_instrument_id);
+        let command_is_supported = supports_execution(&cmd.instrument_id);
+        let initialized_is_supported = supports_execution(&initialized_instrument_id);
         if command_is_supported {
             tracing::warn!(
                 command_instrument_id = %cmd.instrument_id,
@@ -1092,9 +1091,4 @@ pub(super) fn order_initialized_instrument_id(
         }
     }
     initialized_instrument_id
-}
-
-pub(super) fn is_supported_tbank_submit_instrument(instrument_id: &InstrumentId) -> bool {
-    crate::common::ids::TbankInstrumentIdParts::from_str(&instrument_id.to_string())
-        .is_ok_and(|parts| parts.is_supported_family())
 }

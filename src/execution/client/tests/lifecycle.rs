@@ -43,7 +43,6 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Code, Request, Response, Status, transport::Server};
 
 use nautilus_model::{
-    accounts::{AccountAny, MarginAccount},
     enums::{
         AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
         PositionSide, TimeInForce, TrailingOffsetType, TriggerType,
@@ -3457,6 +3456,13 @@ async fn run_order_status_report_query_test(
     });
     seed_sber_metadata(&mut client);
     client.connect_for_queries().await.unwrap();
+
+    let mut excluded = cmd.clone();
+    excluded.instrument_id = Some(InstrumentId::from("CNYRUB_TOM_CETS.MOEX"));
+    let task = client.generate_order_status_report_task(&excluded).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+    assert!((task.finish)().is_err());
+    assert!(state_calls.lock().unwrap().is_empty());
 
     let report =
         <TbankExecutionClient as nautilus_common::clients::ExecutionClient>::generate_order_status_report(

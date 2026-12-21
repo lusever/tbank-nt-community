@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+use nautilus_model::identifiers::InstrumentId;
+
 use crate::common::{
     consts::{MOEX, SPBE, SPBFUT_CLASS_CODE, TQBR_CLASS_CODE},
     error::{Result, TbankAdapterError},
@@ -44,7 +46,7 @@ impl TbankInstrumentIdParts {
 
     /// Returns whether the identifier belongs to a family supported by this adapter.
     pub fn is_supported_family(&self) -> bool {
-        self.is_spbe_share() || self.is_moex_tqbr_equity() || self.is_moex_futures()
+        supported_family(&self.venue, &self.class_code)
     }
 
     /// Returns whether the identifier has a supported public venue suffix.
@@ -74,6 +76,27 @@ impl FromStr for TbankInstrumentIdParts {
             venue: venue.to_string(),
         })
     }
+}
+
+fn supported_family(venue: &str, class_code: &str) -> bool {
+    match venue {
+        MOEX => matches!(class_code, TQBR_CLASS_CODE | SPBFUT_CLASS_CODE),
+        SPBE => class_code != SPBFUT_CLASS_CODE,
+        _ => false,
+    }
+}
+
+/// Checks execution coverage without allocating strings or requiring a populated cache.
+pub(crate) fn supports_execution(instrument_id: &InstrumentId) -> bool {
+    instrument_id
+        .symbol
+        .as_str()
+        .rsplit_once('_')
+        .is_some_and(|(ticker, class)| {
+            !ticker.is_empty()
+                && !class.is_empty()
+                && supported_family(instrument_id.venue.as_str(), class)
+        })
 }
 
 /// Builds a canonical Nautilus instrument ID from a T-Bank ticker and class code.

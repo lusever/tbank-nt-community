@@ -612,25 +612,19 @@ async fn account_registration_gate_observes_nautilus_cache() {
             ..TbankExecutionClientConfig::default()
         },
     );
-    cache
-        .borrow_mut()
-        .add_account(AccountAny::Margin(MarginAccount::new(
-            AccountState::new(
-                account_id,
-                AccountType::Margin,
-                Vec::new(),
-                Vec::new(),
-                true,
-                UUID4::new(),
-                UnixNanos::from(1),
-                UnixNanos::from(1),
-                None,
-            ),
-            true,
-        )))
-        .unwrap();
-
-    client.await_account_registered().await.unwrap();
+    let state = |ts: u64| AccountState::new(
+        account_id, AccountType::Margin, Vec::new(), Vec::new(), true, UUID4::new(),
+        UnixNanos::from(ts), UnixNanos::from(ts), None,
+    );
+    cache.borrow_mut().update_account_state(&state(1)).unwrap();
+    let startup = state(2);
+    let ready = client.await_account_registered(Some(startup.event_id));
+    tokio::pin!(ready);
+    assert!(futures_util::poll!(&mut ready).is_pending(), "stale cached balance must not admit submissions");
+    cache.borrow_mut().update_account_state(&startup).unwrap();
+    cache.borrow_mut().update_account_state(&state(3)).unwrap();
+    ready.await.unwrap();
+    assert!(client.await_account_registered(None).await.is_err());
 }
 
 #[tokio::test]
@@ -2003,13 +1997,23 @@ async fn submit_uses_order_initialized_instrument_when_command_instrument_diverg
 }
 
 #[test]
-fn submit_instrument_scope_covers_spbe_shares_and_moex_futures() {
-    assert!(super::is_supported_tbank_submit_instrument(
-        &"AAPL_SPBXM.SPBE".parse().unwrap()
-    ));
-    assert!(super::is_supported_tbank_submit_instrument(
-        &"Si-9.26_SPBFUT.MOEX".parse().unwrap()
-    ));
+fn execution_scope_is_consistent_before_instrument_discovery() {
+    let client = test_client(TbankExecutionClientConfig::default());
+    for (id, supported) in [
+        ("SBER_TQBR.MOEX", true),
+        ("AAPL_SPBXM.SPBE", true),
+        ("Si-9.26_SPBFUT.MOEX", true),
+        ("Si-9.26_SPBFUT.SPBE", false),
+        ("BOND_TQTF.MOEX", false),
+        ("CNYRUB_TOM_CETS.MOEX", false),
+        ("IMOEX2_INDEX.MOEX", false),
+        ("SBER_TQBR.SIM", false),
+        ("SBER.MOEX", false),
+    ] {
+        let instrument = InstrumentId::from(id);
+        assert_eq!(client.supports_order_status_query(instrument), supported, "{id}");
+        assert_eq!(client.provides_bulk_position_coverage(instrument), supported, "{id}");
+    }
 }
 
 #[test]
@@ -2978,4 +2982,48 @@ async fn prevalidated_orders_delegate_dynamic_permissions_to_broker() {
         let result = super::submit::prepare_nautilus_order(&mut client.runtime, cmd).await;
         assert_eq!(result.is_ok(), broker_validates, "{:#?}", result.err());
     }
+}
+
+#[tokio::test]
+async fn live_node_applies_startup_portfolio_before_execution_is_ready() {
+    let service = MockOperationsService::default();
+    let calls = Arc::clone(&service.portfolio_calls);
+    *service.portfolio_response.lock().unwrap() = Some(PortfolioResponse {
+        account_id: "account-1".into(),
+        total_amount_portfolio: Some(MoneyValue {
+            currency: "rub".into(),
+            units: 100,
+            nano: 0,
+        }),
+        ..PortfolioResponse::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(crate::grpc::generated::users_service_server::UsersServiceServer::new(crate::testing::QuotaUsersService))
+            .add_service(OperationsServiceServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let config = TbankExecutionClientConfig {
+        environment: TbankEnvironment::Live,
+        endpoint: Some(format!("http://{addr}")),
+        token: Some("test-token".into()),
+        account_id: Some("account-1".into()),
+        ..Default::default()
+    };
+    let mut node = nautilus_live::node::LiveNode::builder(
+        TraderId::from("TRADER-001"), nautilus_common::enums::Environment::Sandbox,
+    ).unwrap()
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .with_timeout_connection_secs(3)
+        .add_exec_client(None, Box::new(crate::TbankExecutionClientFactory::new()), Box::new(config))
+        .unwrap().build().unwrap();
+    node.start().await.unwrap();
+    assert!(node.is_running());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    node.stop().await.unwrap();
 }

@@ -52,6 +52,7 @@ use crate::execution::events::{
     fill_report_commission,
 };
 
+use crate::common::ids::supports_execution;
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::FutureExt;
@@ -725,12 +726,16 @@ impl TbankExecutionClient {
     /// Connects the client to the configured T-Bank endpoint.
     pub async fn connect(&mut self) -> Result<()> {
         if self.core.is_connected() {
-            return self.runtime.connect_for_node(&mut self.task_owner).await;
+            return self
+                .runtime
+                .connect_for_node(&mut self.task_owner)
+                .await
+                .map(|_| ());
         }
         self.runtime.ensure_previous_generation_resolved()?;
         let pending_cancels = self.restore_cached_execution_intents()?;
-        self.runtime.connect_for_node(&mut self.task_owner).await?;
-        if let Err(error) = self.await_account_registered().await {
+        let startup_event = self.runtime.connect_for_node(&mut self.task_owner).await?;
+        if let Err(error) = self.await_account_registered(startup_event).await {
             if let Err(cleanup_error) = self.disconnect_async().await {
                 tracing::error!(%cleanup_error, "T-Bank account-registration rollback drain failed");
             }
@@ -821,22 +826,38 @@ impl TbankExecutionClient {
         Ok(cancels)
     }
 
-    async fn await_account_registered(&self) -> Result<()> {
+    async fn await_account_registered(&self, startup_event: Option<UUID4>) -> Result<()> {
+        let event_id = startup_event.ok_or_else(|| {
+            TbankAdapterError::ConfigError(
+                "T-Bank startup portfolio did not provide an account state".to_string(),
+            )
+        })?;
         let timeout = self.runtime.config.account_registration_timeout;
-        let started = Instant::now();
-        let poll_interval = Duration::from_millis(10);
-        loop {
-            if self.core.cache().account(&self.core.account_id).is_some() {
-                return Ok(());
+        tokio::time::timeout(timeout, async {
+            // A previous session can already have an account. Later stream events may
+            // also have arrived by the time the node polls this future again.
+            while !self
+                .core
+                .cache()
+                .account(&self.core.account_id)
+                .is_some_and(|account| {
+                    account
+                        .events_ref()
+                        .iter()
+                        .rev()
+                        .any(|event| event.event_id == event_id)
+                })
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if started.elapsed() >= timeout {
-                return Err(TbankAdapterError::ConfigError(format!(
-                    "timed out waiting for Nautilus account registration after {} ms",
-                    timeout.as_millis()
-                )));
-            }
-            tokio::time::sleep(poll_interval).await;
-        }
+        })
+        .await
+        .map_err(|_| {
+            TbankAdapterError::ConfigError(format!(
+                "timed out waiting for Nautilus account registration after {} ms",
+                timeout.as_millis()
+            ))
+        })
     }
 
     /// Connects only the query services required for reconciliation.
@@ -1820,13 +1841,16 @@ impl TbankExecutionRuntime {
         Ok(())
     }
 
-    async fn connect_for_node(&mut self, task_owner: &mut TbankExecutionTaskOwner) -> Result<()> {
+    async fn connect_for_node(
+        &mut self,
+        task_owner: &mut TbankExecutionTaskOwner,
+    ) -> Result<Option<UUID4>> {
         self.refresh_data_event_sender();
         if self.is_connected() && self.lifecycle_active.load(Ordering::Acquire) {
             return if task_owner.mutation_admission_open.load(Ordering::Acquire)
                 && task_owner.session_tasks.is_open()
             {
-                Ok(())
+                Ok(None)
             } else {
                 Err(TbankAdapterError::ConfigError(
                     "T-Bank execution client is already connected for queries only; disconnect before opening an execution session".to_string(),
@@ -1866,13 +1890,16 @@ impl TbankExecutionRuntime {
             self.publish_startup_account_state().await
         }
         .await;
-        if let Err(error) = setup_result {
-            drop(setup_guard);
-            if let Err(cleanup_error) = self.disconnect_async(task_owner).await {
-                tracing::error!(%cleanup_error, "T-Bank execution setup rollback drain failed");
+        let startup_event = match setup_result {
+            Ok(event) => event,
+            Err(error) => {
+                drop(setup_guard);
+                if let Err(cleanup_error) = self.disconnect_async(task_owner).await {
+                    tracing::error!(%cleanup_error, "T-Bank execution setup rollback drain failed");
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         setup_guard.disarm();
         tracing::info!(
             environment = ?self.config.environment,
@@ -1881,7 +1908,7 @@ impl TbankExecutionRuntime {
             account_id_present = true,
             "connected T-Bank execution client"
         );
-        Ok(())
+        Ok(startup_event)
     }
 
     /// Connects only the query services required for reconciliation.
@@ -4998,18 +5025,20 @@ impl TbankExecutionRuntime {
         Ok(())
     }
 
-    async fn publish_startup_account_state(&mut self) -> Result<()> {
+    async fn publish_startup_account_state(&mut self) -> Result<Option<UUID4>> {
         if !self.emitter.is_initialized() {
-            return Ok(());
+            return Ok(None);
         }
         let portfolio = self.query_portfolio().await?;
         if let Some(state) = account_state_from_portfolio(&portfolio)
             .map_err(|error| TbankAdapterError::ConfigError(error.to_string()))?
         {
+            let event_id = state.event_id;
             self.publish_account_state(state)
                 .map_err(|error| TbankAdapterError::ConfigError(error.to_string()))?;
+            return Ok(Some(event_id));
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn load_instrument_metadata(
@@ -5990,10 +6019,17 @@ impl TbankExecutionRuntime {
 
     async fn query_order_status_report_by_ids(
         &mut self,
+        instrument_id: Option<InstrumentId>,
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
+        if let Some(id) = instrument_id {
+            anyhow::ensure!(
+                supports_execution(&id),
+                "T-Bank does not support order status queries for {id}"
+            );
+        }
         let requested_client_order_id = client_order_id;
         if let Some(identity) =
             self.known_broker_order_identity(client_order_id.as_ref(), venue_order_id.as_ref())

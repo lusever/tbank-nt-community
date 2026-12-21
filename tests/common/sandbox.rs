@@ -648,18 +648,20 @@ async fn sandbox_execution_client_with_trading(
             // waits for readiness. This direct-client harness must perform the same boundary step.
             let connect = ExecutionClient::connect(&mut client);
             tokio::pin!(connect);
+            // The stream can publish before the startup RPC. Keep applying account
+            // events until the client has seen its own snapshot in the cache.
+            let mut latest = None;
             loop {
                 tokio::select! {
                     result = &mut connect => {
                         result?;
-                        bail!("execution client connected before publishing initial AccountState");
+                        break latest.context("execution client connected before publishing initial AccountState")?;
                     }
                     event = receiver.recv() => {
                         let event = event.context("execution event channel closed during connect")?;
                         if let ExecutionEvent::Account(state) = event {
                             cache.borrow_mut().update_account_state(&state)?;
-                            connect.await?;
-                            break state;
+                            latest = Some(state);
                         }
                     }
                 }

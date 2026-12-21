@@ -3966,12 +3966,9 @@ async fn generate_order_status_reports_recovers_old_stop_parent_before_window_fi
         None,
         None,
     );
-    let reports =
-        <TbankExecutionClient as nautilus_common::clients::ExecutionClient>::generate_order_status_reports(
-            &client, &cmd,
-        )
-        .await
-        .unwrap();
+    let task = client.generate_order_status_reports_task(&cmd).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+    let reports = (task.finish)().unwrap();
 
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].venue_order_id.to_string(), "stop-order-1");
@@ -5275,35 +5272,24 @@ async fn generate_fill_reports_returns_operation_history_trades() {
     assert!(operation_calls.lock().unwrap().is_empty());
     assert!(order_requests.lock().unwrap().is_empty());
 
-    let generate = || {
-        <TbankExecutionClient as nautilus_common::clients::ExecutionClient>::generate_fill_reports(
-            &client,
-            GenerateFillReports::new(
-                UUID4::new(),
-                current_unix_nanos(),
-                None,
-                None,
-                Some(UnixNanos::from(requested_start)),
-                None,
-                None,
-                None,
-            ),
-        )
-    };
-    let first_generation = generate();
-    tokio::pin!(first_generation);
-    tokio::select! {
-        () = operation_started.notified() => {}
-        _ = &mut first_generation => panic!("fill generation completed before its blocked operation query"),
-        () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
-            panic!("fill generation did not reach its blocked operation query")
-        }
-    }
+    let command = GenerateFillReports::new(
+        UUID4::new(), current_unix_nanos(), None, None, Some(UnixNanos::from(requested_start)),
+        None, None, None,
+    );
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let worker = tokio::spawn(task.collection);
+    tokio::time::timeout(std::time::Duration::from_secs(3), operation_started.notified())
+        .await.expect("fill worker did not reach its blocked operation query");
+    assert_eq!(client.runtime.report_requests.in_flight(), 1);
     let (late_sender, mut late_receiver) = tokio::sync::mpsc::unbounded_channel();
     nautilus_common::live::runner::replace_data_event_sender(late_sender);
     operation_release.notify_one();
-    let first = first_generation.await.unwrap();
-    let second = generate().await.unwrap();
+    worker.await.unwrap();
+    assert_eq!(client.runtime.report_requests.in_flight(), 0);
+    assert!(late_receiver.try_recv().is_err(), "worker published before core finalization");
+    let first = (task.finish)().unwrap();
+    assert!(first.iter().all(|fill| !fill.is_settlement));
+    let second = client.generate_fill_reports(command).await.unwrap();
 
     assert_eq!(first.len(), 2);
     assert_eq!(first[0].venue_order_id.to_string(), "stop-order-1");
@@ -6280,4 +6266,51 @@ async fn scoped_fill_snapshot_queries_order_state_repeats_and_filters_after_comm
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn position_worker_commits_only_on_current_session_finish() {
+    let service = MockOperationsService::default();
+    *service.positions_response.lock().unwrap() = Some(PositionsResponse::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(crate::grpc::generated::users_service_server::UsersServiceServer::new(crate::testing::QuotaUsersService))
+            .add_service(OperationsServiceServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let mut client = test_client(TbankExecutionClientConfig {
+        environment: TbankEnvironment::Live,
+        token: Some("test-token".into()),
+        account_id: Some("account-1".to_string()),
+        endpoint: Some(format!("http://{addr}")),
+        ..TbankExecutionClientConfig::default()
+    });
+    client.connect_for_queries().await.unwrap();
+    let cmd = GeneratePositionStatusReports::new(UUID4::new(), current_unix_nanos(), None, None, None, None, None);
+    let projection = Arc::clone(&client.runtime.position_projection);
+    for id in ["SBER_TQBR.MOEX", "BOND_TQTF.MOEX"] {
+        super::record_position_projection(&projection, &nautilus_model::reports::PositionStatusReport::new(
+            client.account_id(), InstrumentId::from(id), PositionSide::Long, Quantity::from(1),
+            UnixNanos::from(1), UnixNanos::from(1), None, None, None,
+        ));
+    }
+    drop(client.generate_position_status_reports_task(&cmd).unwrap());
+    assert_eq!(client.runtime.report_requests.in_flight(), 0);
+    let stale = client.generate_position_status_reports_task(&cmd).unwrap();
+    tokio::spawn(stale.collection).await.unwrap();
+    client.disconnect_async().await.unwrap();
+    client.connect_for_queries().await.unwrap();
+    assert!((stale.finish)().is_err());
+    let task = client.generate_position_status_reports_task(&cmd).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+    assert!(projection.lock().unwrap().values().all(|p| !p.is_flat));
+    let reports = (task.finish)().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].instrument_id, InstrumentId::from("SBER_TQBR.MOEX"));
+    assert_eq!(reports[0].position_side, PositionSide::Flat);
+    assert_eq!(projection.lock().unwrap().values().filter(|p| !p.is_flat).count(), 1);
 }

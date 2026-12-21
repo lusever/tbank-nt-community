@@ -12,6 +12,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
+use crate::common::ids::supports_execution;
 use crate::execution::events::TbankFillCommission;
 
 #[derive(Debug, Clone, Default)]
@@ -2006,6 +2007,7 @@ pub(super) fn reconcile_position_source_snapshot(
                 && !position.is_flat
                 && position.ts_last <= ts_init
                 && !current_keys.contains(key.as_str())
+                && supports_execution(&position.instrument_id)
         })
         .map(|(key, position)| (key.clone(), position.clone()))
         .collect::<Vec<_>>();
@@ -2039,7 +2041,7 @@ pub(super) fn reconcile_position_source_snapshot(
         ));
     }
     for (key, position) in projection.iter_mut() {
-        if position.account_id == account_id {
+        if position.account_id == account_id && supports_execution(&position.instrument_id) {
             position.advance_source_watermark(source, ts_init);
             if position.source == source
                 && position.is_flat

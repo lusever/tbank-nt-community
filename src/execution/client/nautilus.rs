@@ -8,6 +8,12 @@ use std::{
 use super::*;
 use crate::common::venue::TbankVenue;
 use anyhow::Context;
+use nautilus_common::{
+    clients::ExecutionReportTask,
+    messages::execution::{
+        GenerateFillReports, GenerateOrderStatusReports, GeneratePositionStatusReports,
+    },
+};
 
 #[derive(Clone, Copy)]
 struct ExecutionMassStatusWindow {
@@ -182,8 +188,37 @@ fn ensure_operation_order_mapping_consistent(
 }
 
 impl PreparedFillReports {
-    fn publish_provenance(&self, client: &TbankExecutionRuntime) {
+    fn finish(self, client: &TbankExecutionRuntime) -> anyhow::Result<Vec<FillReport>> {
+        anyhow::ensure!(
+            self.complete,
+            "T-Bank fill report query returned an incomplete snapshot; refusing partial authoritative fill reports"
+        );
         client.publish_snapshot_fill_provenance(&self.provenance);
+        Ok(self.reports)
+    }
+}
+
+impl PreparedPositionReports {
+    fn finish(
+        mut self,
+        projection: &Arc<Mutex<HashMap<String, TbankProjectedPosition>>>,
+        cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        anyhow::ensure!(
+            self.complete,
+            "T-Bank position status report query returned an incomplete snapshot; refusing partial authoritative position reports"
+        );
+        apply_position_snapshot(
+            projection,
+            self.account_id,
+            &mut self.reports,
+            cmd.ts_init,
+            TbankPositionProjectionSource::SecuritiesSnapshot,
+            true,
+        );
+        self.reports
+            .retain(|report| position_report_matches_command(report, cmd));
+        Ok(self.reports)
     }
 }
 
@@ -211,7 +246,7 @@ fn utc_day_start(timestamp: UnixNanos) -> UnixNanos {
 
 pub(super) fn order_report_matches_command(
     report: &OrderStatusReport,
-    cmd: &nautilus_common::messages::execution::GenerateOrderStatusReports,
+    cmd: &GenerateOrderStatusReports,
 ) -> bool {
     let active = report.order_status.is_open() || report.order_status.is_inflight();
     cmd.instrument_id
@@ -222,10 +257,7 @@ pub(super) fn order_report_matches_command(
                 && cmd.end.is_none_or(|end| report.ts_last <= end)))
 }
 
-pub(super) fn fill_report_matches_command(
-    report: &FillReport,
-    cmd: &nautilus_common::messages::execution::GenerateFillReports,
-) -> bool {
+pub(super) fn fill_report_matches_command(report: &FillReport, cmd: &GenerateFillReports) -> bool {
     cmd.instrument_id
         .is_none_or(|instrument_id| report.instrument_id == instrument_id)
         && cmd
@@ -252,10 +284,7 @@ pub(super) fn report_instrument_matches_identity(
     parts.ticker.eq_ignore_ascii_case(ticker) && parts.class_code.eq_ignore_ascii_case(class_code)
 }
 
-fn report_time_matches_command(
-    ts_last: UnixNanos,
-    cmd: &nautilus_common::messages::execution::GenerateOrderStatusReports,
-) -> bool {
+fn report_time_matches_command(ts_last: UnixNanos, cmd: &GenerateOrderStatusReports) -> bool {
     cmd.start.is_none_or(|start| ts_last >= start) && cmd.end.is_none_or(|end| ts_last <= end)
 }
 
@@ -289,7 +318,7 @@ fn merge_open_order_states(order_states: &mut Vec<OrderState>, open_states: Vec<
 
 pub(super) fn order_state_matches_report_command(
     state: &OrderState,
-    cmd: &nautilus_common::messages::execution::GenerateOrderStatusReports,
+    cmd: &GenerateOrderStatusReports,
 ) -> anyhow::Result<bool> {
     if cmd.instrument_id.is_some_and(|id| {
         !state.ticker.is_empty()
@@ -321,7 +350,7 @@ pub(super) fn stop_order_links_to_state(stop: &StopOrder, state: &OrderState) ->
 
 pub(super) fn stop_order_matches_report_command(
     stop: &StopOrder,
-    cmd: &nautilus_common::messages::execution::GenerateOrderStatusReports,
+    cmd: &GenerateOrderStatusReports,
     linked_state: Option<&OrderState>,
 ) -> anyhow::Result<bool> {
     if let Some(instrument_id) = cmd.instrument_id {
@@ -367,7 +396,7 @@ pub(super) fn stop_order_matches_report_command(
 
 pub(super) fn position_report_matches_command(
     report: &PositionStatusReport,
-    cmd: &nautilus_common::messages::execution::GeneratePositionStatusReports,
+    cmd: &GeneratePositionStatusReports,
 ) -> bool {
     cmd.instrument_id
         .is_none_or(|instrument_id| report.instrument_id == instrument_id)
@@ -448,7 +477,7 @@ pub(super) fn submit_commands_from_list(
 // unrelated account operation has no order identity (notably synthetic sandbox operation IDs).
 async fn prepare_scoped_order_fill_reports(
     client: &mut TbankExecutionRuntime,
-    cmd: nautilus_common::messages::execution::GenerateFillReports,
+    cmd: GenerateFillReports,
 ) -> anyhow::Result<PreparedFillReports> {
     let requested = cmd
         .venue_order_id
@@ -541,10 +570,9 @@ async fn prepare_scoped_order_fill_reports(
 }
 
 async fn prepare_fill_reports(
-    execution_client: &TbankExecutionClient,
-    cmd: nautilus_common::messages::execution::GenerateFillReports,
+    mut client: TbankExecutionRuntime,
+    cmd: GenerateFillReports,
 ) -> anyhow::Result<PreparedFillReports> {
-    let mut client = execution_client.runtime.clone();
     if let Some(venue_order_id) = cmd.venue_order_id {
         let known = client.known_broker_order_identity(None, Some(&venue_order_id));
         let regular_order = match known {
@@ -778,7 +806,7 @@ async fn prepare_fill_reports(
 
 async fn prepare_position_status_reports(
     client: &mut TbankExecutionRuntime,
-    cmd: &nautilus_common::messages::execution::GeneratePositionStatusReports,
+    cmd: &GeneratePositionStatusReports,
 ) -> anyhow::Result<PreparedPositionReports> {
     let positions = client.query_positions().await?;
     let account_id = if positions.account_id.is_empty() {
@@ -865,6 +893,268 @@ async fn prepare_position_status_reports(
     })
 }
 
+impl TbankExecutionClient {
+    // Keep network I/O off the node thread. A canceled collection must release
+    // admission, and a late continuation must never commit into a new session.
+    fn report_task<C: Send + 'static, T: 'static>(
+        &self,
+        kind: &'static str,
+        collection: impl Future<Output = anyhow::Result<C>> + Send + 'static,
+        finish: impl FnOnce(C) -> anyhow::Result<T> + 'static,
+    ) -> Option<ExecutionReportTask<T>> {
+        let request = self.runtime.begin_report_request().ok()?;
+        let lifecycle = Arc::clone(&self.runtime.lifecycle_active);
+        Some(ExecutionReportTask::new(
+            async move {
+                let _request = request;
+                let start = Instant::now();
+                let result = collection.await;
+                tracing::debug!(
+                    kind,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    success = result.is_ok(),
+                    "collected T-Bank execution report"
+                );
+                result
+            },
+            move |collected| {
+                anyhow::ensure!(
+                    lifecycle.load(Ordering::Acquire),
+                    "T-Bank report session has ended"
+                );
+                finish(collected)
+            },
+        ))
+    }
+}
+
+async fn prepare_order_status_reports(
+    mut client: TbankExecutionRuntime,
+    cmd: &GenerateOrderStatusReports,
+) -> anyhow::Result<Vec<OrderStatusReport>> {
+    let mut queried_order_states = if cmd.open_only {
+        client.query_open_orders().await?.orders
+    } else if let Some(start) = cmd.start {
+        client
+            .query_orders_since(i128::from(start.as_u64()))
+            .await?
+            .orders
+    } else {
+        client.query_orders(true).await?.orders
+    };
+    if !cmd.open_only {
+        let open_order_states = client.query_open_orders().await?.orders;
+        merge_open_order_states(&mut queried_order_states, open_order_states);
+    }
+    let queried_stops = client
+        .query_stop_orders_for_reconciliation(None)
+        .await?
+        .stop_orders;
+
+    // Activated children can fall inside the requested time range even when the parent
+    // stop was created earlier and the broker's order-history query omitted the child.
+    // Recover those children before applying time filters. A complete, mismatching stop
+    // instrument identity is enough to avoid an unnecessary child query; incomplete parent
+    // identities must be resolved from the child state.
+    if !cmd.open_only {
+        let stops_for_child_recovery = queried_stops
+            .iter()
+            .filter(|stop| {
+                cmd.instrument_id.is_none_or(|instrument_id| {
+                    stop.ticker.is_empty()
+                        || stop.class_code.is_empty()
+                        || report_instrument_matches_identity(
+                            instrument_id,
+                            &stop.ticker,
+                            &stop.class_code,
+                        )
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        client
+            .append_missing_activated_stop_children(
+                &mut queried_order_states,
+                &stops_for_child_recovery,
+            )
+            .await?;
+    }
+
+    let mut order_states = Vec::with_capacity(queried_order_states.len());
+    for state in &queried_order_states {
+        if order_state_matches_report_command(state, cmd)? {
+            order_states.push(state.clone());
+        }
+    }
+
+    // Keep stop parents available for identity correlation, then apply report scopes using
+    // the recovered child timestamp when one exists.
+    let mut stops = Vec::with_capacity(queried_stops.len());
+    for stop in queried_stops {
+        let linked_state = queried_order_states
+            .iter()
+            .find(|state| stop_order_links_to_state(&stop, state));
+        if stop_order_matches_report_command(&stop, cmd, linked_state)? {
+            stops.push(stop);
+        }
+    }
+    let stop_by_id = stops
+        .iter()
+        .map(|stop| (stop.stop_order_id.clone(), stop))
+        .collect::<HashMap<_, _>>();
+    let stop_id_by_exchange_order_id = stops
+        .iter()
+        .filter_map(|stop| {
+            stop.exchange_order_id
+                .as_ref()
+                .filter(|order_id| !order_id.is_empty())
+                .map(|order_id| (order_id.clone(), stop.stop_order_id.clone()))
+        })
+        .collect::<HashMap<_, _>>();
+    let stop_client_order_ids = stops
+        .iter()
+        .filter_map(|stop| {
+            client
+                .broker_order_index
+                .lock()
+                .expect("broker_order_index lock")
+                .client_order_id_for_venue_order_id(stop.stop_order_id.as_str())
+                .map(|client_order_id| (stop.stop_order_id.clone(), client_order_id))
+        })
+        .collect::<HashMap<_, _>>();
+
+    let mut activated_stop_ids = HashSet::new();
+    let mut reports = Vec::with_capacity(order_states.len() + stops.len());
+    for state in order_states {
+        let activated_stop_id = stop_by_id
+            .contains_key(state.order_request_id.as_str())
+            .then(|| state.order_request_id.clone())
+            .or_else(|| {
+                stop_id_by_exchange_order_id
+                    .get(state.order_id.as_str())
+                    .cloned()
+            });
+        if let Some(stop_id) = activated_stop_id
+            && let Some(stop) = stop_by_id.get(stop_id.as_str())
+        {
+            activated_stop_ids.insert(stop_id.clone());
+            let metadata = match client.metadata_for_stop_order(stop).await {
+                Ok(metadata) => metadata,
+                Err(error) if reconciliation_adapter_error_is_safe_to_skip(&error) => {
+                    tracing::warn!(
+                        %error,
+                        "skipping T-Bank activated stop order with unsupported or invalid event identity"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            client.record_broker_order_id(
+                TbankBrokerOrderRoute::StopOrder,
+                stop.stop_order_id.as_str(),
+            );
+            if let Some(client_order_id) = stop_client_order_ids.get(stop_id.as_str()) {
+                client.record_stop_order_context(client_order_id, stop, &metadata);
+            }
+            if !state.order_id.is_empty() {
+                client.record_activated_stop_child_mapping(
+                    stop_client_order_ids
+                        .get(stop_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    stop.stop_order_id.as_str(),
+                    state.order_id.as_str(),
+                );
+            }
+            let managed_order_type = client.managed_order_type_for_client_order_id(
+                stop_client_order_ids
+                    .get(stop_id.as_str())
+                    .map(String::as_str),
+            );
+            match activated_stop_child_status_report_with_context(
+                client.account_id(),
+                stop,
+                &state,
+                cmd.ts_init,
+                metadata.lot,
+                stop_client_order_ids
+                    .get(stop_id.as_str())
+                    .map(String::as_str),
+                Some(&client.instruments),
+                managed_order_type,
+            ) {
+                Ok(report) => reports.push(report),
+                Err(error) if reconnect_reconciliation_error_is_safe_to_skip(&error) => {
+                    tracing::warn!(%error, "skipping T-Bank activated stop order event");
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            match client
+                .order_status_report_from_state_with_lots(client.account_id(), state, cmd.ts_init)
+                .await
+            {
+                Ok(report) => reports.push(report),
+                Err(error) if reconnect_reconciliation_error_is_safe_to_skip(&error) => {
+                    tracing::warn!(%error, "skipping T-Bank order event");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for stop in stops {
+        if activated_stop_ids.contains(stop.stop_order_id.as_str()) {
+            continue;
+        }
+        if cmd.open_only
+            && StopOrderStatusOption::try_from(stop.status).ok()
+                != Some(StopOrderStatusOption::StopOrderStatusActive)
+        {
+            continue;
+        }
+        let client_order_id = stop_client_order_ids.get(stop.stop_order_id.as_str());
+        let metadata = match client.metadata_for_stop_order(&stop).await {
+            Ok(metadata) => metadata,
+            Err(error) if reconciliation_adapter_error_is_safe_to_skip(&error) => {
+                tracing::warn!(
+                    %error,
+                    "skipping T-Bank stop order with unsupported or invalid event identity"
+                );
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        client.record_broker_order_id(
+            TbankBrokerOrderRoute::StopOrder,
+            stop.stop_order_id.as_str(),
+        );
+        if let Some(client_order_id) = client_order_id {
+            client.record_stop_order_context(client_order_id, &stop, &metadata);
+        }
+        let managed_order_type = client
+            .managed_order_type_for_client_order_id(client_order_id.map(|value| value.as_str()));
+        let mut report = match stop_order_status_report_with_context(
+            client.account_id(),
+            stop,
+            cmd.ts_init,
+            metadata.lot,
+            Some(&client.instruments),
+            managed_order_type,
+        ) {
+            Ok(report) => report,
+            Err(error) if reconnect_reconciliation_error_is_safe_to_skip(&error) => {
+                tracing::warn!(%error, "skipping T-Bank stop order event");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        report.client_order_id = client_order_id.map(|value| value.as_str().into());
+        reports.push(report);
+    }
+    reports.retain(|report| order_report_matches_command(report, cmd));
+    Ok(reports)
+}
+
 #[async_trait(?Send)]
 impl ExecutionClient for TbankExecutionClient {
     fn is_connected(&self) -> bool {
@@ -884,9 +1174,15 @@ impl ExecutionClient for TbankExecutionClient {
     }
 
     fn handles_order_venue(&self, venue: Venue) -> bool {
-        crate::common::venue::TbankVenue::from_str(venue.as_str())
-            .ok()
-            .is_some_and(|venue| TbankVenue::all().contains(&venue))
+        TbankVenue::from_str(venue.as_str()).is_ok()
+    }
+
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        supports_execution(&instrument_id)
+    }
+
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        supports_execution(&instrument_id)
     }
 
     fn oms_type(&self) -> OmsType {
@@ -1431,6 +1727,7 @@ impl ExecutionClient for TbankExecutionClient {
             .spawn_read_only_command_task(&self.runtime, "query_order", async move {
                 let result = client
                     .query_order_status_report_by_ids(
+                        Some(cmd.instrument_id),
                         Some(cmd.client_order_id),
                         cmd.venue_order_id,
                         cmd.ts_init,
@@ -1528,301 +1825,107 @@ impl ExecutionClient for TbankExecutionClient {
         let _report_request = self.runtime.begin_report_request()?;
         let mut client = self.runtime.clone();
         client
-            .query_order_status_report_by_ids(cmd.client_order_id, cmd.venue_order_id, cmd.ts_init)
+            .query_order_status_report_by_ids(
+                cmd.instrument_id,
+                cmd.client_order_id,
+                cmd.venue_order_id,
+                cmd.ts_init,
+            )
             .await
     }
 
     fn generate_order_status_report_task(
         &self,
         cmd: &nautilus_common::messages::execution::GenerateOrderStatusReport,
-    ) -> Option<nautilus_common::clients::ExecutionReportTask<Option<OrderStatusReport>>> {
-        let report_request = self.runtime.begin_report_request().ok()?;
+    ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
         let mut client = self.runtime.clone();
-        let client_order_id = cmd.client_order_id;
-        let venue_order_id = cmd.venue_order_id;
-        let ts_init = cmd.ts_init;
-        Some(nautilus_common::clients::ExecutionReportTask::new(
+        let cmd = cmd.clone();
+        self.report_task(
+            "order",
             async move {
-                let _report_request = report_request;
                 client
-                    .query_order_status_report_by_ids(client_order_id, venue_order_id, ts_init)
+                    .query_order_status_report_by_ids(
+                        cmd.instrument_id,
+                        cmd.client_order_id,
+                        cmd.venue_order_id,
+                        cmd.ts_init,
+                    )
                     .await
             },
             Ok,
-        ))
+        )
     }
 
     async fn generate_order_status_reports(
         &self,
-        cmd: &nautilus_common::messages::execution::GenerateOrderStatusReports,
+        cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let _report_request = self.runtime.begin_report_request()?;
-        let mut client = self.runtime.clone();
-        let mut queried_order_states = if cmd.open_only {
-            client.query_open_orders().await?.orders
-        } else if let Some(start) = cmd.start {
-            client
-                .query_orders_since(i128::from(start.as_u64()))
-                .await?
-                .orders
-        } else {
-            client.query_orders(true).await?.orders
-        };
-        if !cmd.open_only {
-            let open_order_states = client.query_open_orders().await?.orders;
-            merge_open_order_states(&mut queried_order_states, open_order_states);
-        }
-        let queried_stops = client
-            .query_stop_orders_for_reconciliation(None)
-            .await?
-            .stop_orders;
+        let _request = self.runtime.begin_report_request()?;
+        prepare_order_status_reports(self.runtime.clone(), cmd).await
+    }
 
-        // Activated children can fall inside the requested time range even when the parent
-        // stop was created earlier and the broker's order-history query omitted the child.
-        // Recover those children before applying time filters. A complete, mismatching stop
-        // instrument identity is enough to avoid an unnecessary child query; incomplete parent
-        // identities must be resolved from the child state.
-        if !cmd.open_only {
-            let stops_for_child_recovery = queried_stops
-                .iter()
-                .filter(|stop| {
-                    cmd.instrument_id.is_none_or(|instrument_id| {
-                        stop.ticker.is_empty()
-                            || stop.class_code.is_empty()
-                            || report_instrument_matches_identity(
-                                instrument_id,
-                                &stop.ticker,
-                                &stop.class_code,
-                            )
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            client
-                .append_missing_activated_stop_children(
-                    &mut queried_order_states,
-                    &stops_for_child_recovery,
-                )
-                .await?;
-        }
-
-        let mut order_states = Vec::with_capacity(queried_order_states.len());
-        for state in &queried_order_states {
-            if order_state_matches_report_command(state, cmd)? {
-                order_states.push(state.clone());
-            }
-        }
-
-        // Keep stop parents available for identity correlation, then apply report scopes using
-        // the recovered child timestamp when one exists.
-        let mut stops = Vec::with_capacity(queried_stops.len());
-        for stop in queried_stops {
-            let linked_state = queried_order_states
-                .iter()
-                .find(|state| stop_order_links_to_state(&stop, state));
-            if stop_order_matches_report_command(&stop, cmd, linked_state)? {
-                stops.push(stop);
-            }
-        }
-        let stop_by_id = stops
-            .iter()
-            .map(|stop| (stop.stop_order_id.clone(), stop))
-            .collect::<HashMap<_, _>>();
-        let stop_id_by_exchange_order_id = stops
-            .iter()
-            .filter_map(|stop| {
-                stop.exchange_order_id
-                    .as_ref()
-                    .filter(|order_id| !order_id.is_empty())
-                    .map(|order_id| (order_id.clone(), stop.stop_order_id.clone()))
-            })
-            .collect::<HashMap<_, _>>();
-        let stop_client_order_ids = stops
-            .iter()
-            .filter_map(|stop| {
-                client
-                    .broker_order_index
-                    .lock()
-                    .expect("broker_order_index lock")
-                    .client_order_id_for_venue_order_id(stop.stop_order_id.as_str())
-                    .map(|client_order_id| (stop.stop_order_id.clone(), client_order_id))
-            })
-            .collect::<HashMap<_, _>>();
-
-        let mut activated_stop_ids = HashSet::new();
-        let mut reports = Vec::with_capacity(order_states.len() + stops.len());
-        for state in order_states {
-            let activated_stop_id = stop_by_id
-                .contains_key(state.order_request_id.as_str())
-                .then(|| state.order_request_id.clone())
-                .or_else(|| {
-                    stop_id_by_exchange_order_id
-                        .get(state.order_id.as_str())
-                        .cloned()
-                });
-            if let Some(stop_id) = activated_stop_id
-                && let Some(stop) = stop_by_id.get(stop_id.as_str())
-            {
-                activated_stop_ids.insert(stop_id.clone());
-                let metadata = match client.metadata_for_stop_order(stop).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if reconciliation_adapter_error_is_safe_to_skip(&error) => {
-                        tracing::warn!(
-                            %error,
-                            "skipping T-Bank activated stop order with unsupported or invalid event identity"
-                        );
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                client.record_broker_order_id(
-                    TbankBrokerOrderRoute::StopOrder,
-                    stop.stop_order_id.as_str(),
-                );
-                if let Some(client_order_id) = stop_client_order_ids.get(stop_id.as_str()) {
-                    client.record_stop_order_context(client_order_id, stop, &metadata);
-                }
-                if !state.order_id.is_empty() {
-                    client.record_activated_stop_child_mapping(
-                        stop_client_order_ids
-                            .get(stop_id.as_str())
-                            .map(String::as_str)
-                            .unwrap_or(""),
-                        stop.stop_order_id.as_str(),
-                        state.order_id.as_str(),
-                    );
-                }
-                let managed_order_type = client.managed_order_type_for_client_order_id(
-                    stop_client_order_ids
-                        .get(stop_id.as_str())
-                        .map(String::as_str),
-                );
-                match activated_stop_child_status_report_with_context(
-                    client.account_id(),
-                    stop,
-                    &state,
-                    cmd.ts_init,
-                    metadata.lot,
-                    stop_client_order_ids
-                        .get(stop_id.as_str())
-                        .map(String::as_str),
-                    Some(&client.instruments),
-                    managed_order_type,
-                ) {
-                    Ok(report) => reports.push(report),
-                    Err(error) if reconnect_reconciliation_error_is_safe_to_skip(&error) => {
-                        tracing::warn!(%error, "skipping T-Bank activated stop order event");
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                match client
-                    .order_status_report_from_state_with_lots(
-                        client.account_id(),
-                        state,
-                        cmd.ts_init,
-                    )
-                    .await
-                {
-                    Ok(report) => reports.push(report),
-                    Err(error) if reconnect_reconciliation_error_is_safe_to_skip(&error) => {
-                        tracing::warn!(%error, "skipping T-Bank order event");
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        for stop in stops {
-            if activated_stop_ids.contains(stop.stop_order_id.as_str()) {
-                continue;
-            }
-            if cmd.open_only
-                && StopOrderStatusOption::try_from(stop.status).ok()
-                    != Some(StopOrderStatusOption::StopOrderStatusActive)
-            {
-                continue;
-            }
-            let client_order_id = stop_client_order_ids.get(stop.stop_order_id.as_str());
-            let metadata = match client.metadata_for_stop_order(&stop).await {
-                Ok(metadata) => metadata,
-                Err(error) if reconciliation_adapter_error_is_safe_to_skip(&error) => {
-                    tracing::warn!(
-                        %error,
-                        "skipping T-Bank stop order with unsupported or invalid event identity"
-                    );
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            client.record_broker_order_id(
-                TbankBrokerOrderRoute::StopOrder,
-                stop.stop_order_id.as_str(),
-            );
-            if let Some(client_order_id) = client_order_id {
-                client.record_stop_order_context(client_order_id, &stop, &metadata);
-            }
-            let managed_order_type = client.managed_order_type_for_client_order_id(
-                client_order_id.map(|value| value.as_str()),
-            );
-            let mut report = match stop_order_status_report_with_context(
-                client.account_id(),
-                stop,
-                cmd.ts_init,
-                metadata.lot,
-                Some(&client.instruments),
-                managed_order_type,
-            ) {
-                Ok(report) => report,
-                Err(error) if reconnect_reconciliation_error_is_safe_to_skip(&error) => {
-                    tracing::warn!(%error, "skipping T-Bank stop order event");
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            report.client_order_id = client_order_id.map(|value| value.as_str().into());
-            reports.push(report);
-        }
-        reports.retain(|report| order_report_matches_command(report, cmd));
-        Ok(reports)
+    fn generate_order_status_reports_task(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        let client = self.runtime.clone();
+        let cmd = cmd.clone();
+        self.report_task(
+            "orders",
+            async move { prepare_order_status_reports(client, &cmd).await },
+            Ok,
+        )
     }
 
     async fn generate_fill_reports(
         &self,
-        cmd: nautilus_common::messages::execution::GenerateFillReports,
+        cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let _report_request = self.runtime.begin_report_request()?;
-        let prepared = prepare_fill_reports(self, cmd).await?;
-        anyhow::ensure!(
-            prepared.complete,
-            "T-Bank fill report query returned an incomplete snapshot; refusing partial authoritative fill reports"
-        );
-        prepared.publish_provenance(&self.runtime);
-        Ok(prepared.reports)
+        let _request = self.runtime.begin_report_request()?;
+        prepare_fill_reports(self.runtime.clone(), cmd)
+            .await?
+            .finish(&self.runtime)
+    }
+
+    fn generate_fill_reports_task(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        let runtime = self.runtime.clone();
+        self.report_task(
+            "fills",
+            prepare_fill_reports(self.runtime.clone(), cmd.clone()),
+            move |prepared| prepared.finish(&runtime),
+        )
     }
 
     async fn generate_position_status_reports(
         &self,
-        cmd: &nautilus_common::messages::execution::GeneratePositionStatusReports,
+        cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        let _report_request = self.runtime.begin_report_request()?;
+        let _request = self.runtime.begin_report_request()?;
+        prepare_position_status_reports(&mut self.runtime.clone(), cmd)
+            .await?
+            .finish(&self.runtime.position_projection, cmd)
+    }
+
+    fn generate_position_status_reports_task(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
         let mut client = self.runtime.clone();
-        let mut prepared = prepare_position_status_reports(&mut client, cmd).await?;
-        anyhow::ensure!(
-            prepared.complete,
-            "T-Bank position status report query returned an incomplete snapshot; refusing partial authoritative position reports"
-        );
-        apply_position_snapshot(
-            &client.position_projection,
-            prepared.account_id,
-            &mut prepared.reports,
-            cmd.ts_init,
-            TbankPositionProjectionSource::SecuritiesSnapshot,
-            true,
-        );
-        prepared
-            .reports
-            .retain(|report| position_report_matches_command(report, cmd));
-        Ok(prepared.reports)
+        let projection = Arc::clone(&client.position_projection);
+        let cmd = cmd.clone();
+        self.report_task(
+            "positions",
+            async move {
+                Ok((
+                    prepare_position_status_reports(&mut client, &cmd).await?,
+                    cmd,
+                ))
+            },
+            move |(prepared, cmd)| prepared.finish(&projection, &cmd),
+        )
     }
 
     async fn generate_mass_status(
@@ -1849,7 +1952,7 @@ impl ExecutionClient for TbankExecutionClient {
         // identities depend on that order history. Clamp both historical sources to the same
         // boundary and report incomplete coverage when the caller requested an earlier start.
         let window = execution_mass_status_window(requested_start, utc_day_start(ts_init));
-        let order_cmd = nautilus_common::messages::execution::GenerateOrderStatusReports::new(
+        let order_cmd = GenerateOrderStatusReports::new(
             UUID4::new(),
             ts_init,
             false,
@@ -1859,7 +1962,7 @@ impl ExecutionClient for TbankExecutionClient {
             None,
             None,
         );
-        let fill_cmd = nautilus_common::messages::execution::GenerateFillReports::new(
+        let fill_cmd = GenerateFillReports::new(
             UUID4::new(),
             ts_init,
             None,
@@ -1869,20 +1972,13 @@ impl ExecutionClient for TbankExecutionClient {
             None,
             None,
         );
-        let position_cmd = nautilus_common::messages::execution::GeneratePositionStatusReports::new(
-            UUID4::new(),
-            ts_init,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let position_cmd =
+            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
 
         status.add_order_reports(self.generate_order_status_reports(&order_cmd).await?);
         let mut reports_complete = window.complete;
         let mut pending_fill_provenance = Vec::new();
-        let fill_reports = match prepare_fill_reports(self, fill_cmd).await {
+        let fill_reports = match prepare_fill_reports(self.runtime.clone(), fill_cmd).await {
             Ok(prepared) => {
                 reports_complete &= prepared.complete;
                 pending_fill_provenance = prepared.provenance;

@@ -960,7 +960,6 @@ async fn periodic_stream_checks_advance_sparse_bars_and_fail_closed() {
                     &sender,
                     MarketDataResponse {
                         payload: Some(market_data_response::Payload::Candle(candle)),
-                        ..Default::default()
                     },
                     &kind,
                     &client.instrument_metadata,
