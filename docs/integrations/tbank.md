@@ -1,6 +1,6 @@
 # T-Bank adapter capability matrix
 
-This matrix describes the development version of `tbank-nt-community` with NautilusTrader
+This matrix describes `tbank-nt-community` v0.7.0 with NautilusTrader
 `v2.0.0rc11`.
 
 ## Instruments and data
@@ -10,6 +10,7 @@ This matrix describes the development version of `tbank-nt-community` with Nauti
 | MOEX TQBR equities | Supported | Canonical ID: `{ticker}_{class_code}.MOEX` |
 | SPB equities | Supported | Canonical ID: `{ticker}_{class_code}.SPBE`; includes `SPBKZ` shares settled in `KZT` |
 | MOEX futures | Supported | Canonical ID: `{ticker}_{class_code}.MOEX`; Nautilus `FuturesContract`, points pricing, expiry and contract multiplier |
+| MOEX CETS | Market data only | Explicit `{ticker}_CETS.MOEX` IDs support streaming data and historical bars without a Nautilus instrument definition or order routing |
 | Instrument discovery | Supported | Supported shares and futures are loaded during `DataClient::connect`; standard instrument filters can narrow requests |
 | Live quotes and trades | Supported | T-Bank market-data streams; quote subscriptions are chunked to 300 instruments per stream and prices use canonical instrument precision |
 | Order book snapshots | Supported | `SubscribeBookDepth`; supports T-Bank depths 1, 10, 20, 30, 40, and 50 levels; defaults to 10; native venue deltas are unavailable |
@@ -18,7 +19,7 @@ This matrix describes the development version of `tbank-nt-community` with Nauti
 | Historical trades | Limited | `RequestTrades` supports instrument lists within the last hour; `limit` requires one instrument |
 | History catalog write-back | Limited | `update_catalog=true` supports verified external LAST bars through the Nautilus `DataEngine` with `streaming`. Parquet rc11 records empty coverage adjacent to an existing file. Trade history cannot certify complete coverage. |
 | Archive/catalog downloader | Not provided | Archive ingestion and catalog policy belong in consumers |
-| OTC, dealer, ETF, bonds, currencies | Not supported | These instrument families remain outside the adapter scope |
+| OTC, dealer, ETF, bonds, currency trading | Not supported | These instrument families remain outside the adapter scope |
 
 Non-tradable indicative instruments are opt-in: a consumer supplies each definition through
 `TbankDataClientConfig::indicative_instruments` when it needs the instrument for market data or
